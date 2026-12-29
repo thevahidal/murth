@@ -5,3 +5,6 @@ node_modules/
 voice/*.tzf.gz
 !voice/en-fa.tzf.gz
 voice/*.part
+
+site/dist/*
+!site/dist/img/

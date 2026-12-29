@@ -2,6 +2,8 @@
 
 A dark space of 90,000 particles of light with nothing built in. You type or talk, and an agent called Murth becomes what you ask for: drawings, clocks, lists, words, music.
 
+[thevahidal.github.io/murth](https://thevahidal.github.io/murth/), built with [Jake](https://github.com/thevahidal/jake) from `site/`.
+
 ## Run
 
 Needs Node 18+, a browser with WebGL 2, and the [Claude Code](https://claude.com/claude-code) CLI signed in.
