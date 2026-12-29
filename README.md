@@ -28,7 +28,7 @@ English, Chinese, Hindi, Spanish, Arabic, French, German, Bengali, Portuguese, R
 
 ## Privacy
 
-Speech is turned into text locally. Requests and the current scene go to Claude. The last 30 exchanges are kept in `memory.json`, which is not in this repository.
+Speech is turned into text locally. Requests and the current scene go to Claude, including what you type into the panels Murth makes (never password fields). A few seconds after you use such a panel, Murth takes a look by itself, which is also a Claude request. The last 30 exchanges are kept in `memory.json`, which is not in this repository.
 
 ## Credits
 

@@ -81,7 +81,7 @@ function onEvent(e) {
 function run(line) {
   line = line.trim()
   // A newer request is waiting, so stop polishing the old one
-  if (!line.startsWith('{') || (turn.review && queue.length)) return
+  if (!line.startsWith('{') || ((turn.review || turn.notice) && queue.length)) return
   let cmd
   try { cmd = JSON.parse(line) } catch (e) { return turn.results.push(Promise.resolve({ ok: false, error: `Invalid JSON (${e.message}): ${line.slice(0, 120)}` })) }
   console.log(`  ${((Date.now() - turn.at) / 1000).toFixed(1)}s`, cmd.op, cmd.id || cmd.text || '')
@@ -96,7 +96,7 @@ async function settle() {
   if (turn !== now) return
   if (errors.length) console.log('  errors:', errors)
   if (!errors.length || now.tries >= 2 || !agent) {
-    if (now.drew && !now.review && !queue.length && agent) return review(now)
+    if (now.drew && !now.notice && !now.review && !queue.length && agent) return review(now)
     return finish(errors.length && !now.review ? 'Part of that didn’t form.' : '')
   }
   now.tries++; now.results = []
@@ -118,22 +118,34 @@ async function review(now) {
   ])
 }
 function finish(message) {
-  if (turn?.ask) { memory.push({ at: new Date().toLocaleString(), person: turn.ask, murth: turn.did }); saveMemory() }
+  if (turn?.ask || (turn?.notice && turn.did.length)) { memory.push({ at: new Date().toLocaleString(), person: turn.ask || '(did something by hand)', murth: turn.did }); saveMemory() }
   turn = null
   send({ busy: false, say: message || undefined })
   if (queue.length) begin(queue.shift())
 }
+// The person did something without asking. Look once things settle, and mostly stay silent.
+let lookTimer, lookedAt = 0
+function notice() {
+  clearTimeout(lookTimer)
+  const wait = lookedAt + 6000 - Date.now()
+  if (wait > 0) return lookTimer = setTimeout(notice, wait)
+  if (turn || !pages.size) return
+  lookedAt = Date.now()
+  begin('', true)
+}
+const NOTICE = `<notice>They asked nothing; you just noticed what they did (personDid, fields). Usually reply only {"op":"ok"}. Act only when it truly helps now: they are stuck or made a mistake the object did not already explain, they just got right what you were helping with, or your own words on screen are out of date (replace them, or send say with text ""). Then one short line, nothing drawn, no sound. Never narrate what they do, never mention watching, never repeat yourself.</notice>`
 const tell = text => agent.proc.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content: text } }) + '\n')
-async function begin(text) {
-  turn = { ask: text, did: [], text: '', results: [], tries: 0, at: Date.now() }
-  send({ busy: true })
+async function begin(text, look) {
+  const now = turn = { ask: text, notice: look, did: [], text: '', results: [], tries: 0, at: Date.now() }
+  if (!look) send({ busy: true })
   agent ??= startAgent()
   const state = await command({ op: 'state', full: agent.fresh, take: true })
-  if (!agent) return
+  if (!agent || turn !== now) return
+  if (look && (!state.ok || !state.value.personDid.length || queue.length)) return finish('')
   const before = agent.fresh && memory.length ? `<memory>${JSON.stringify(memory.slice(-30))}</memory>\n` : ''
   agent.fresh = false
-  console.log('ask:', text)
-  tell(`${before}<scene>${JSON.stringify(state.value || {})}</scene>\n${text}`)
+  console.log(look ? 'noticed: ' + state.value.personDid.at(-1) : 'ask: ' + text)
+  tell(`${before}<scene>${JSON.stringify(state.value || {})}</scene>\n${look ? NOTICE : text}`)
 }
 
 /* ---------- http ---------- */
@@ -174,6 +186,7 @@ http.createServer(async (req, res) => {
       const b = await read(req)
       return reply(200, await Promise.all([b].flat().map(c => command(c))))
     }
+    if (route === 'POST /notice') { notice(); return reply(200, { ok: true }) }
     if (route === 'POST /ask') {
       const text = String((await read(req)).text || '').slice(0, 4000)
       if (text) turn ? queue.push(text) : begin(text)

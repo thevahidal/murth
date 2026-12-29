@@ -13,7 +13,7 @@ canvas{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
 .thing{position:absolute;left:0;top:0;touch-action:none;user-select:none;-webkit-user-select:none;cursor:grab}
 .thing:active{cursor:grabbing}
 .thing.none{pointer-events:none}
-.thing iframe{position:absolute;inset:14px;width:calc(100% - 28px);height:calc(100% - 28px);border:0;background:none;pointer-events:auto;transition:opacity .35s,filter .35s}
+.thing iframe{position:absolute;inset:0;width:100%;height:100%;border:0;background:none;pointer-events:auto;transition:opacity .35s,filter .35s}
 .thing iframe.away{opacity:0;filter:blur(10px)}
 .dragging iframe{pointer-events:none!important}
 #bar{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);width:min(620px,calc(100% - 32px));text-align:center;z-index:9999}
@@ -573,7 +573,7 @@ const outward = (o, list) => {
   const at = place(o)
   return (Array.isArray(list) ? list : []).slice(0, 160).map(g => ({
     t: String(g.t).slice(0, 80), s: clamp(+g.s || 16, 4, 400) * at.s, b: String(g.b), f: String(g.f), c: String(g.c), l: String(g.l),
-    x: at.x + ((+g.x || 0) + 14 - o.w / 2) * at.s, y: at.y + ((+g.y || 0) + 14 - o.h / 2) * at.s,
+    x: at.x + ((+g.x || 0) - o.w / 2) * at.s, y: at.y + ((+g.y || 0) - o.h / 2) * at.s,
   }))
 }
 const GOO = '<svg width="0" height="0" style="position:absolute" aria-hidden="true"><filter id="goo"><feColorMatrix values="1 0 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 9 -1.3"/></filter></svg>'
@@ -604,8 +604,18 @@ function living(FORM) {
   addEventListener('DOMContentLoaded', () => {
     learn(document.body); arrive(document.body)
     requestAnimationFrame(() => tell({ spell: glyphs(document.body) }))
-    // Text that doesn't fit asks for a taller layer
-    const fits = () => { const more = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight) - innerHeight; if (more > 2) tell({ grow: more }) }
+    // Text that doesn't fit asks for a taller layer, unless growing didn't help
+    let short = 0
+    const fits = () => { const more = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight) - innerHeight; if (more > 2 && more !== short) tell({ grow: more }); short = more }
+    // Everything the person does in here is known at once
+    const named = el => (el.getAttribute('aria-label') || el.placeholder || el.name || el.id || el.type || 'field').slice(0, 60)
+    const valued = el => /^(checkbox|radio)$/.test(el.type) ? el.checked : String(el.value ?? el.textContent).slice(0, 1000)
+    const fields = () => [...document.querySelectorAll('input,textarea,select,[contenteditable]')].filter(el => !/^(password|hidden|button|submit)$/.test(el.type)).slice(0, 40).map(el => ({ name: named(el), value: valued(el) }))
+    const did = text => { tell({ did: text, fields: fields() }); setTimeout(() => tell({ fields: fields() }), 150) }
+    addEventListener('input', e => { if (e.target.type !== 'password') did({ typed: named(e.target), value: valued(e.target) }) }, true)
+    addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.matches('input,textarea')) did({ pressed: 'Enter' }) }, true)
+    addEventListener('click', e => { const el = e.target.closest?.('button,a,[onclick],[role=button],label,summary') || (getComputedStyle(e.target).cursor === 'pointer' && e.target); if (el) did({ pressed: (el.innerText || named(el)).trim().slice(0, 60) }) }, true)
+    setTimeout(() => tell({ fields: fields() }), 400)
     document.fonts.ready.then(fits); setTimeout(fits, 300)
     new MutationObserver(list => {
       const fresh = []
@@ -619,7 +629,7 @@ function living(FORM) {
       }
       for (const m of list) for (const n of m.addedNodes) if (n.nodeType === 1 && n.isConnected && !('ghost' in n.dataset) && !/^(SCRIPT|STYLE)$/.test(n.tagName)) { learn(n); if (n.textContent.trim()) fresh.push(n) }
       if (fresh.length) { fresh.slice(0, 30).forEach(arrive); tell({ spell: fresh.slice(0, 30).flatMap(glyphs) }) }
-      tell({ words: glyphs(document.body) }); fits()
+      tell({ words: glyphs(document.body), fields: fields() }); fits()
     }).observe(document.body, { childList: true, characterData: true, subtree: true })
   })
 }
@@ -755,12 +765,18 @@ addEventListener('message', e => {
   if ('memo' in e.data && JSON.stringify(e.data.memo ?? null).length < 30000) { o.memo = e.data.memo; keep() }
   if (e.data.pull) {
     const p = e.data.pull, at = place(o)
-    if (p.on === 'down') { o.from = [at.x + (p.x + 14 - o.w / 2) * at.s, at.y + (p.y + 14 - o.h / 2) * at.s]; o.down(...o.from) }
+    if (p.on === 'down') { o.from = [at.x + (p.x - o.w / 2) * at.s, at.y + (p.y - o.h / 2) * at.s]; o.down(...o.from) }
     else if (o.from) { if (p.on === 'move') { hand.x = o.from[0] + p.x; hand.y = o.from[1] + p.y; o.drags(hand.x, hand.y) } else { o.from = null; o.up() } }
   }
   if (e.data.spell) { o.seen = place(o); o.words = outward(o, e.data.spell); spell(o.words) }
-  // Only small layers grow, and only a few times, so a page that fills its height can't run away
-  if (e.data.grow > 0 && o.h < 360 && (o.grew = (o.grew || 0) + 1) < 5) { o.h = Math.min(360, o.h + e.data.grow); keep() }
+  if (e.data.grow > 0 && (o.h < 360 || !source(o)) && (o.grew = (o.grew || 0) + 1) < 5) { o.h = Math.max(o.h, Math.min(H - 110, o.h + e.data.grow)); keep() }
+  if (Array.isArray(e.data.fields)) o.fields = e.data.fields.slice(0, 40)
+  if (e.data.did) {
+    const d = e.data.did
+    if (d.typed) note(`typed "${String(d.value).slice(0, 400)}" into ${d.typed} of ${o.id}`, `${o.id}/${d.typed}`)
+    else note(`pressed "${String(d.pressed).slice(0, 60)}" in ${o.id}`)
+    stir()
+  }
   if (e.data.words) { o.seen = place(o); o.words = outward(o, e.data.words) }
   if (e.data.scatter && Date.now() - (o.dusted || 0) > 600) { o.dusted = Date.now(); scatter(spots(outward(o, e.data.scatter))) }
   if (e.data.do && typeof e.data.do === 'object') { try { perform({ id: o.id, ...e.data.do }) } catch (err) { console.warn(err.message) } }
@@ -936,7 +952,7 @@ const OPS = {
         return {
           id: o.id, ...Object.fromEntries(SPEC.filter(keep).map(k => [k, o[k]])),
           ...(!o.full && { x: +(p.x / W * 2 - 1).toFixed(2), y: +(1 - p.y / H * 2).toFixed(2), box: (o.html && o.words?.length ? lines(o).reduce((a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]) : [p.x - o.w * p.s / 2, p.y - o.h * p.s / 2, p.x + o.w * p.s / 2, p.y + o.h * p.s / 2]).map(Math.round) }),
-          madeOf: ['glsl', 'path', 'text', 'html'].filter(k => o[k]), showing: o.words?.map(w => w.t).join(' ').slice(0, 600) || undefined,
+          madeOf: ['glsl', 'path', 'text', 'html'].filter(k => o[k]), showing: o.words?.map(w => w.t).join(' ').slice(0, 600) || undefined, fields: o.fields?.length ? o.fields : undefined,
         }
       }),
     }
@@ -1166,7 +1182,10 @@ const hand = { x: -9999, y: -9999, down: 0 }, grab = { x: 0, y: 0, r: 70, on: fa
 let touched = null
 // What the person did by hand since the last request
 const events = []
-function note(text) { if (events.at(-1)?.text === text) events.pop(); events.push({ text, time: Date.now() }); if (events.length > 12) events.shift() }
+function note(text, key = text) { if (events.at(-1)?.key === key) events.pop(); events.push({ text, key, time: Date.now() }); if (events.length > 20) events.shift() }
+// After a pause Murth takes a look by itself, usually without a word
+let stirring
+function stir() { clearTimeout(stirring); stirring = setTimeout(() => { if (!busy && !document.hidden) post('/notice', {}).catch(() => {}) }, 2200) }
 const under = (x, y) => [...things.values()].filter(o => !o.full && (o.glsl || o.path || o.text) && Math.abs(x - o.at.x) < o.at.w / 2 && Math.abs(y - o.at.y) < o.at.h / 2)
 // Which objects have matter under the hand, most first
 const state = new Float32Array(N * 9)
