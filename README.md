@@ -14,6 +14,10 @@ Open http://localhost:4747. Click once for sound, and press Talk once to allow t
 
 `PORT` changes the port and `WISP_MODEL` the model (default `sonnet`).
 
+## Languages
+
+English, Chinese, Hindi, Spanish, Arabic, French, German, Bengali, Portuguese, Russian and Persian, detected from the voice. English and Persian are included. The others download once, about 30 MB each, the first time they are spoken.
+
 ## Files
 
 - `index.html`: particle engine, music, voice and touch

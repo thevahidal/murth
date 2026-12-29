@@ -2,3 +2,6 @@ memory.json
 .DS_Store
 *.log
 node_modules/
+voice/*.tzf.gz
+!voice/en-fa.tzf.gz
+voice/*.part

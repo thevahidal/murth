@@ -4,6 +4,20 @@ const { spawn } = require('node:child_process')
 const PORT = +process.env.PORT || 4747, MODEL = process.env.WISP_MODEL || 'sonnet'
 const HOSTS = [`localhost:${PORT}`, `127.0.0.1:${PORT}`]
 const VOICE = { 'worker.js': 'text/javascript', 'mic.js': 'text/javascript', 'tinyasr.wasm': 'application/wasm', 'en-fa.tzf.gz': 'application/octet-stream', 'silero_vad.onnx.gz': 'application/octet-stream', 'tinylid.bin.gz': 'application/octet-stream' }
+// Other languages come from TinyASR the first time they are spoken, then stay in voice/
+const MODELS = 'https://raw.githubusercontent.com/dkaraush/tinyasr/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/models/'
+for (const f of ['zh', 'hi-mr-ur', 'en-es-it-pt', 'ar', 'fr-de', 'bn', 'en-ru-uk']) VOICE[f + '.tzf.gz'] = 'application/octet-stream'
+const coming = {}
+function download(name) {
+  const to = path.join(__dirname, 'voice', name)
+  if (fs.existsSync(to)) return
+  return coming[name] ??= (async () => {
+    const r = await fetch(MODELS + name)
+    if (!r.ok) throw Error(`Could not download ${name}: ${r.status}`)
+    fs.writeFileSync(to + '.part', Buffer.from(await r.arrayBuffer()))
+    fs.renameSync(to + '.part', to)
+  })().finally(() => delete coming[name])
+}
 const file = name => fs.readFileSync(path.join(__dirname, name))
 
 /* ---------- page link ---------- */
@@ -139,6 +153,7 @@ http.createServer(async (req, res) => {
     const voice = req.method === 'GET' && VOICE[req.url.replace('/voice/', '')]
     if (voice) {
       const name = req.url.replace('/voice/', '')
+      await download(name)
       res.writeHead(200, { 'content-type': voice, ...(name.endsWith('.gz') && { 'content-encoding': 'gzip' }) })
       return fs.createReadStream(path.join(__dirname, 'voice', name)).pipe(res)
     }

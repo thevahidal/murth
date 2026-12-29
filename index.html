@@ -22,6 +22,9 @@ canvas{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
 #voice[hidden]{display:none}
 #voice:not([hidden]){display:flex;justify-content:center;gap:4px;height:34px}
 #voice button{font:inherit;font-size:14px;color:var(--dim);background:none;border:0;padding:4px 12px;cursor:pointer;transition:color .2s}
+#voice select{font:inherit;font-size:14px;color:var(--dim);background:none;border:0;padding:4px 8px;cursor:pointer;-webkit-appearance:none;appearance:none;text-align:center}
+#voice select:hover{color:var(--ice)}
+#voice select:focus-visible{outline:1px solid var(--amber);border-radius:6px}
 #voice button:hover{color:var(--ice)}
 #voice button:focus-visible{outline:1px solid var(--amber);border-radius:6px}
 #mic.on{color:var(--amber)}
@@ -36,7 +39,7 @@ canvas{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
 <p id="words" role="status" dir="auto"></p>
 <form id="bar">
   <input id="ask" aria-label="Ask for anything" placeholder="Ask for anything" autocomplete="off" dir="auto" autofocus>
-  <div id="voice" hidden><button type="button" id="mic" aria-pressed="false">Talk</button><button type="button" id="wake"></button><button type="button" id="lang"></button></div>
+  <div id="voice" hidden><button type="button" id="mic" aria-pressed="false">Talk</button><button type="button" id="wake"></button><select id="lang" aria-label="Spoken language"></select></div>
   <p id="say" role="status" dir="auto"></p>
 </form>
 <script>
@@ -1007,22 +1010,39 @@ if (location.protocol.startsWith('http')) {
 }
 
 /* ---------- voice ---------- */
+// Each language by its own name, and the answer when only called by name
+const TONGUES = { en: ['English', 'Yes?'], zh: ['中文', '我在。'], hi: ['हिन्दी', 'जी?'], es: ['Español', '¿Sí?'], ar: ['العربية', 'نعم؟'], fr: ['Français', 'Oui ?'], de: ['Deutsch', 'Ja?'], bn: ['বাংলা', 'হ্যাঁ?'], pt: ['Português', 'Sim?'], ru: ['Русский', 'Да?'], fa: ['فارسی', 'جانم؟'] }
+$('#lang').append(new Option('Auto', 'auto'), ...Object.entries(TONGUES).map(([k, [name]]) => new Option(name, k)))
 const voice = { lang: 'en', hear: 'auto', on: false, live: false, wake: true, last: 0 }
 const remember = (k, v) => { try { localStorage.setItem(k, v) } catch {} }
-try { voice.hear = localStorage.getItem('wisp.hear') || 'auto'; if (voice.hear !== 'auto') voice.lang = voice.hear; voice.wake = localStorage.getItem('wisp.wake') !== 'off' } catch {}
+try { voice.hear = localStorage.getItem('wisp.hear') || 'auto'; if (!TONGUES[voice.hear]) voice.hear = 'auto'; if (voice.hear !== 'auto') voice.lang = voice.hear; voice.wake = localStorage.getItem('wisp.wake') !== 'off' } catch {}
 const showVoice = () => {
   $('#mic').textContent = voice.live ? 'Listening' : 'Talk'
   $('#mic').classList.toggle('on', voice.live); $('#mic').setAttribute('aria-pressed', voice.live)
   $('#wake').textContent = !voice.wake ? 'Wake word off' : voice.on && !voice.live ? 'Waiting for “Murth”' : 'Wake word on'
   $('#wake').setAttribute('aria-pressed', voice.wake)
-  $('#lang').textContent = { auto: 'Auto', en: 'English', fa: 'فارسی' }[voice.hear]
-  $('#lang').setAttribute('aria-label', `Spoken language: ${$('#lang').textContent}. Press to change`)
+  $('#lang').value = voice.hear
 }
 // Spoken requests start with its name. Everything else is dropped here and never leaves this page.
 const NAME_EN = /^\W*(?:(?:hey|hi|okay|ok|so|and|um|uh|oh)\W+)*(?:m[uiey]r+(?:th|t|ph|f|ff|ths|phy|s)|m[eo]rth|(?<=(?:hey|hi|okay|ok)\W+)meth|morph(?=\s*[,.!?]|\s*$))(?![a-z])[\s,.!?:-]*/i
 const NAME_FA = /^[\s،,.!؟]*(?:(?:هی|های|سلام|ای|خب|آهای)[\s،,.!]+)*(?:م[ُو]?ر[ثفسصت]|مورف|میرث)(?=[\s،,.!؟?]|$)[\s،,.!؟?]*/
-const called = text => { const m = text.match(NAME_EN) || text.match(NAME_FA); return m ? { rest: text.slice(m[0].length).trim() } : null }
-const REST = /^\W*(?:stop listening|go to sleep|sleep now|good ?bye|that'?s all)(?:\W+m[uiey]r\w+)?\W*$|^[\s،,.!؟]*(?:بخواب|گوش نده|دیگه گوش نده|خداحافظ)[\s،,.!؟]*$/i
+const NAME_ANY = /^[\s,.!?،。，！？¿¡]*(?:(?:hola|oye|oi|olá|salut|dis|привет|эй|नमस्ते|हे|হ্যালো|你好|嘿)[\s,.!?،。，！？]*)?(?:м[ёеуэ]рф?[тсз]?ь?(?![а-яё])|मर्[थफत]|मुर्[थफत]|मार्थ|मेर्थ|মার্থ|মার্ফ|মুর্থ|মর্থ|[默莫墨摩沃][斯思丝]|murte?(?![a-z]))[\s,.!?،。，！？।]*/i
+const NAME_IN = /(?<![\p{L}\p{M}])(?:m[uiey]r+(?:th|ph|f|ff)(?:['’]s|s)?|merth|مورث|مورف|м[ёеу]рт|मर्थ|मार्थ|মার্থ|মুর্থ|默斯|莫斯|沃斯)(?![\p{L}\p{M}])/iu
+const GREET = /^\W*(?:(?:hey|hi|hello|yo|ok|okay|dear|oh|so|well|good (?:morning|afternoon|evening|night|day)|morning|evening|wake up|are you there|you there|listen|excuse me|please|my|there|hallo|guten (?:morgen|tag|abend)|hola|buenos d[ií]as|buenas (?:tardes|noches)|bonjour|bonsoir|salut|olá|bom dia|boa (?:tarde|noite))\W*)+$|^[\s،,.!؟]*(?:(?:سلام|هی|های|صبح بخیر|شب بخیر|بیدار شو|مرحبا|صباح الخير|السلام عليكم|你好|嗨|早上好|नमस्ते|हेलो|सुनो|হ্যালো|নমস্কার|привет|здравствуй|доброе утро|добрый (?:день|вечер))[\s،,.!؟。，]*)+$/i
+// "Murth, …", "good morning Murth, …" and "… , Murth" all call it. Deep inside a long sentence it is only being talked about.
+const called = text => {
+  const m = text.match(NAME_EN) || text.match(NAME_FA) || text.match(NAME_ANY)
+  if (m) return { rest: text.slice(m[0].length).trim() }
+  const n = text.match(NAME_IN)
+  if (!n) return null
+  const before = text.slice(0, n.index).trim(), after = text.slice(n.index + n[0].length).replace(/^[\s,.!?:،؟。，！？।-]+/, '')
+  if (GREET.test(before)) return { rest: after }
+  const lead = before.split(/\s+/).length
+  // At the end, or after a few words such as "can you, Murth, …"
+  if (!after) return /\b(?:about|of|with|to|for|called|named|is|the)$/i.test(before) ? null : { rest: before.replace(/[\s,،，]+$/, '') }
+  return lead <= 3 && /[,،，]$/.test(before) ? { rest: `${before} ${after}` } : null
+}
+const REST = /^\W*(?:stop listening|go to sleep|sleep now|good ?bye|that'?s all)(?:\W+m[uiey]r\w+)?\W*$|^[\s¿¡]*(?:deja de escuchar|para de ouvir|arrête d'écouter|hör auf zuzuhören|不要听了|хватит слушать|सुनना बंद करो|توقف عن الاستماع|শোনা বন্ধ করো)[\s.!。।]*$|^[\s،,.!؟]*(?:بخواب|گوش نده|دیگه گوش نده|خداحافظ)[\s،,.!؟]*$/i
 const QUIET = 30000
 // on: the microphone is open. live: listening to everything, else only for its name.
 function wakeUp() {
@@ -1059,15 +1079,16 @@ function loadVoice() {
     })
     voice.worker.onmessage = ({ data: m }) => {
       if (m.error) { say(m.error); hush() }
+      if (m.learning) say(`Loading ${TONGUES[m.learning][0]}`)
       if (m.lang) voice.lang = m.lang
       if (m.final) {
-        const name = called(m.final) || called(m.also || ''), text = name ? name.rest : voice.live ? m.final : ''
+        const first = called(m.final), name = first || called(m.also || ''), text = first ? first.rest : name ? name.rest && m.final : voice.live ? m.final : ''
         ask.value = ''; voice.known = false
         if (name) wakeUp()
         if (voice.live) voice.last = Date.now()
         if (REST.test(text)) rest()
         else if (text) { inhale(text); request(text) }
-        else if (name) say(voice.lang === 'fa' ? 'جانم؟' : 'Yes?')
+        else if (name) say(TONGUES[voice.lang][1])
       }
       if (m.partial != null && voice.on) {
         if (m.partial !== voice.heard) {
@@ -1124,8 +1145,8 @@ $('#wake').onclick = () => {
   if (voice.wake && !voice.on) listen()
   if (!voice.wake && voice.on && !voice.live) hush()
 }
-$('#lang').onclick = () => {
-  voice.hear = { auto: 'en', en: 'fa', fa: 'auto' }[voice.hear]
+$('#lang').onchange = () => {
+  voice.hear = $('#lang').value
   if (voice.hear !== 'auto') voice.lang = voice.hear
   remember('wisp.hear', voice.hear)
   showVoice()
