@@ -1,0 +1,609 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wisp</title>
+<style>
+:root{--ice:#dcebe5;--dim:#8fa59d;--amber:#ffb765;--bg:#070a0a;color-scheme:dark}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;overflow:hidden;background:var(--bg);color:var(--ice);font:300 15px/1.45 "Avenir Next","Segoe UI",system-ui,sans-serif}
+canvas{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
+button,input,textarea{font:inherit;color:inherit;background:none;border:0;outline:0}
+button{cursor:pointer}
+button:focus-visible{outline:1px solid var(--amber);outline-offset:2px;border-radius:6px}
+.panel{position:absolute;left:0;top:0;transform-origin:center;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;border-radius:22px}
+.panel:active{cursor:grabbing}
+.body{position:absolute;inset:0;padding:26px;overflow:hidden;display:flex;flex-direction:column;transition:opacity .25s,filter .25s}
+.body.swap{opacity:0;filter:blur(8px)}
+.center{align-items:center;justify-content:center;text-align:center}
+.tools{position:absolute;right:12px;top:10px;display:flex;gap:2px;opacity:0;transition:opacity .2s;z-index:1}
+.panel:hover .tools,.panel:focus-within .tools,.pinned .tools{opacity:1}
+@media(hover:none){.tools{opacity:1}}
+.tools button{padding:4px 8px;font-size:12px;color:var(--dim)}
+.tools button:hover,.pinned .pin{color:var(--amber)}
+.big{font-size:52px;font-weight:200;line-height:1.1;font-variant-numeric:tabular-nums}
+.sub{color:var(--dim)}
+.act{margin-top:8px;padding:4px 12px;color:var(--dim)}
+.act:hover{color:var(--ice)}
+.grid{display:grid;grid-template-columns:repeat(7,1fr);gap:2px;margin-top:12px;text-align:center;font-variant-numeric:tabular-nums}
+.grid span{color:var(--dim);font-size:12px;padding:4px 0}
+.grid button{padding:5px 0;border-radius:8px;transition:background .2s}
+.grid button:hover{background:#dcebe51f}
+.grid .today{color:var(--amber);font-weight:600}
+.grid .has{text-decoration:underline;text-underline-offset:4px}
+textarea{flex:1;resize:none;width:100%;margin-top:10px;font-size:18px;user-select:text;-webkit-user-select:text;cursor:text}
+textarea::placeholder,input::placeholder{color:var(--dim)}
+#bar{position:fixed;left:50%;bottom:34px;transform:translateX(-50%);width:min(560px,calc(100% - 32px));text-align:center;z-index:9999}
+#ask{width:100%;text-align:center;font-size:21px;font-weight:300;padding:8px;caret-color:var(--amber)}
+#say{min-height:24px;color:var(--dim)}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<main id="stage"></main>
+<form id="bar">
+  <input id="ask" aria-label="Ask for something" placeholder="Ask for something" autocomplete="off" autofocus>
+  <p id="say" role="status">Try “time”, “focus”, or “help”</p>
+</form>
+<script>
+const $ = s => document.querySelector(s)
+const canvas = $('#c'), ctx = canvas.getContext('2d'), stage = $('#stage'), ask = $('#ask')
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches
+const TAU = Math.PI * 2, FADE_AFTER = 90000
+let W, H, panels = [], leaving = [], past = [], nextId = 1, topZ = 1, sayTimer
+
+const store = {
+  get: (k, d) => { try { return JSON.parse(localStorage.getItem('wisp.' + k)) ?? d } catch { return d } },
+  set: (k, v) => { try { localStorage.setItem('wisp.' + k, JSON.stringify(v)) } catch {} },
+}
+const say = text => {
+  $('#say').textContent = text
+  clearTimeout(sayTimer)
+  sayTimer = setTimeout(() => $('#say').textContent = '', 6000)
+}
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag)
+  if (cls) n.className = cls
+  if (text != null) n.textContent = text
+  return n
+}
+const button = (cls, text, fn) => {
+  const b = el('button', cls, text)
+  b.type = 'button'
+  b.onclick = fn
+  return b
+}
+
+/* ---------- sound ---------- */
+let audio, pad
+const ac = () => { audio ??= new AudioContext(); audio.resume(); return audio }
+function chime() {
+  const a = ac()
+  ;[660, 990].forEach((f, i) => {
+    const o = a.createOscillator(), g = a.createGain(), t = a.currentTime + i * .18
+    o.frequency.value = f
+    g.gain.setValueAtTime(0, t)
+    g.gain.linearRampToValueAtTime(.15, t + .02)
+    g.gain.exponentialRampToValueAtTime(.001, t + 1.6)
+    o.connect(g).connect(a.destination)
+    o.start(t); o.stop(t + 1.7)
+  })
+}
+function startPad() {
+  if (pad) return
+  const a = ac(), out = a.createGain(), low = a.createBiquadFilter(), analyser = a.createAnalyser()
+  low.frequency.value = 650
+  analyser.fftSize = 1024
+  out.gain.setValueAtTime(0, a.currentTime)
+  out.gain.linearRampToValueAtTime(.12, a.currentTime + 2)
+  const osc = [110, 164.8, 220, 277.2, 329.6].flatMap((f, i) => {
+    const o = a.createOscillator(), lfo = a.createOscillator(), g = a.createGain(), depth = a.createGain()
+    o.type = 'triangle'; o.frequency.value = f
+    lfo.frequency.value = .05 + i * .023
+    g.gain.value = .25; depth.gain.value = .2
+    lfo.connect(depth).connect(g.gain)
+    o.connect(g).connect(low)
+    o.start(); lfo.start()
+    return [o, lfo]
+  })
+  low.connect(out); out.connect(analyser).connect(a.destination)
+  pad = { out, osc, analyser, data: new Uint8Array(1024) }
+}
+function stopPad() {
+  if (!pad) return
+  const t = audio.currentTime
+  pad.out.gain.cancelScheduledValues(t)
+  pad.out.gain.setTargetAtTime(0, t, .3)
+  pad.osc.forEach(o => o.stop(t + 2))
+  pad = null
+}
+
+/* ---------- panel types ---------- */
+const CITIES = [['New York', 40.7, -74, 'America/New_York'], ['London', 51.5, 0, 'Europe/London'], ['Dubai', 25.2, 55.3, 'Asia/Dubai'],
+  ['Tokyo', 35.7, 139.7, 'Asia/Tokyo'], ['Sydney', -33.9, 151.2, 'Australia/Sydney'], ['São Paulo', -23.5, -46.6, 'America/Sao_Paulo'],
+  ['Los Angeles', 34, -118.2, 'America/Los_Angeles']]
+  .map(([name, lat, lon, tz]) => ({ name, lat: lat * Math.PI / 180, lon: lon * Math.PI / 180, fmt: new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit', timeZone: tz }) }))
+
+const clockText = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+const left = s => Math.max(0, s.paused ?? s.end - Date.now())
+
+const TYPES = {
+  clock: {
+    single: true, size: [290, 290], shape: 'clock',
+    draw(p, b) { b.classList.add('center'); p.a = b.appendChild(el('div', 'big')); p.b = b.appendChild(el('div', 'sub')) },
+    tick(p) {
+      const d = new Date()
+      p.a.textContent = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      p.b.textContent = d.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' })
+    },
+  },
+  timer: {
+    size: [250, 250], shape: 'timer',
+    draw(p, b) {
+      const s = p.state
+      s.end ??= Date.now() + s.ms
+      b.classList.add('center')
+      p.a = b.appendChild(el('div', 'big'))
+      p.b = b.appendChild(button('act', s.paused != null ? 'Resume' : 'Pause', () => {
+        if (s.done) return dismiss(p)
+        if (s.paused != null) { s.end = Date.now() + s.paused; s.paused = null } else s.paused = left(s)
+        p.b.textContent = s.paused != null ? 'Resume' : 'Pause'
+      }))
+    },
+    tick(p) {
+      const s = p.state
+      p.a.textContent = clockText(Math.ceil(left(s) / 1000))
+      if (!left(s) && !s.done) { s.done = true; p.b.textContent = 'Done'; chime(); say('Time’s up'); p.touched = Date.now() }
+    },
+    busy: p => !p.state.done,
+  },
+  calendar: {
+    single: true, size: [350, 370], shape: 'frame',
+    draw(p, b) {
+      const s = p.state, days = store.get('days', {})
+      if (s.day) {
+        p.size = [350, 240]
+        const d = new Date(s.day + 'T12:00')
+        b.append(el('div', '', d.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' })))
+        const t = b.appendChild(el('textarea'))
+        t.placeholder = 'Nothing here yet'
+        t.setAttribute('aria-label', 'Notes for this day')
+        t.value = days[s.day] || ''
+        t.oninput = () => { days[s.day] = t.value; store.set('days', days) }
+        const back = button('act', 'Back to month', () => { s.day = null; morph(p) })
+        back.style.alignSelf = 'flex-start'; back.style.paddingLeft = 0
+        b.append(back)
+        return
+      }
+      p.size = null
+      const now = new Date(), y = now.getFullYear(), m = now.getMonth()
+      b.append(el('div', '', now.toLocaleDateString([], { month: 'long', year: 'numeric' })))
+      const g = b.appendChild(el('div', 'grid'))
+      ;['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su'].forEach(d => g.append(el('span', '', d)))
+      const count = new Date(y, m + 1, 0).getDate(), first = (new Date(y, m, 1).getDay() + 6) % 7
+      for (let d = 1; d <= count; d++) {
+        const key = `${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`
+        const n = button((d === now.getDate() ? 'today ' : '') + (days[key] ? 'has' : ''), d, () => { s.day = key; morph(p) })
+        if (d === 1) n.style.gridColumnStart = first + 1
+        g.append(n)
+      }
+    },
+  },
+  note: {
+    size: [300, 190], shape: 'frame',
+    draw(p, b) {
+      const t = b.appendChild(el('textarea'))
+      t.placeholder = 'Write something'
+      t.setAttribute('aria-label', 'Note')
+      t.value = p.state.text || ''
+      t.oninput = () => { p.state.text = t.value; saveNotes() }
+    },
+  },
+  calc: {
+    size: [290, 160], shape: 'frame',
+    draw(p, b) { b.classList.add('center'); b.append(el('div', 'sub', p.state.expr), el('div', 'big', p.state.result)) },
+  },
+  world: { single: true, size: [400, 400], shape: 'globe', draw() {} },
+  sound: {
+    single: true, size: [380, 170], shape: 'wave',
+    draw(p, b) { startPad(); b.style.justifyContent = 'flex-end'; b.append(el('div', 'sub', 'Ambient sound')) },
+    close: stopPad, busy: () => true,
+  },
+  help: {
+    single: true, size: [350, 410], shape: 'frame',
+    draw(p, b) {
+      const list = [['time', 'a clock'], ['timer 5 min', 'a countdown'], ['calendar', 'pick a day to write on it'], ['note buy milk', 'a note that is saved'],
+        ['notes', 'your saved notes'], ['15% of 80', 'quick maths'], ['world', 'time around the globe'], ['music', 'ambient sound'], ['focus', '25 minutes and sound'], ['back', 'bring back what left'], ['clear', 'dissolve everything']]
+      for (const [cmd, what] of list) {
+        const n = button('', '', () => run(cmd))
+        n.style.cssText = 'text-align:left;padding:4px 0'
+        n.append(el('span', '', cmd), el('span', 'sub', '  ' + what))
+        n.lastChild.style.marginLeft = '10px'
+        b.append(n)
+      }
+    },
+  },
+}
+
+/* ---------- panels ---------- */
+const orb = { x: 0, y: 0, r: 130, vx: 0, vy: 0, vr: 0 }
+const saveNotes = () => store.set('notes', [...past, ...panels].filter(p => p.type === 'note' && p.state.text).map(p => p.state.text))
+
+function summon(type, state = {}) {
+  const T = TYPES[type]
+  const same = T.single && panels.find(p => p.type === type)
+  if (same) { same.touched = Date.now(); same.vs = 4; return same }
+  const p = { id: nextId++, type, state, x: orb.x, y: orb.y, w: 60, h: 60, s: .3, o: 0, vx: 0, vy: 0, vw: 0, vh: 0, vs: 0, vo: 0, touched: Date.now() }
+  p.el = el('section', 'panel')
+  p.el.setAttribute('aria-label', type)
+  const tools = p.el.appendChild(el('div', 'tools'))
+  tools.append(
+    button('pin', 'Pin', e => { p.pinned = !p.pinned; p.el.classList.toggle('pinned', p.pinned); e.target.textContent = p.pinned ? 'Pinned' : 'Pin' }),
+    button('', 'Close', () => dismiss(p)))
+  p.body = p.el.appendChild(el('div', 'body'))
+  T.draw(p, p.body)
+  stage.append(p.el)
+  panels.push(p)
+  draggable(p)
+  if (type === 'note') saveNotes()
+  assign()
+  return p
+}
+
+function morph(p) {
+  p.touched = Date.now()
+  p.body.classList.add('swap')
+  setTimeout(() => {
+    p.body.replaceChildren()
+    TYPES[p.type].draw(p, p.body)
+    p.body.classList.remove('swap')
+  }, 220)
+}
+
+function dismiss(p, vx = 0, vy = 0) {
+  if (!panels.includes(p)) return
+  panels = panels.filter(q => q !== p)
+  TYPES[p.type].close?.()
+  past.push({ type: p.type, state: p.state })
+  if (p.type === 'note') saveNotes()
+  if (p.el.contains(document.activeElement)) ask.focus()
+  p.el.inert = true
+  leaving.push(p)
+  setTimeout(() => { p.el.remove(); leaving = leaving.filter(q => q !== p) }, 600)
+  for (const d of dots) if (d.owner === p.id) {
+    const a = Math.random() * TAU, f = calm ? 0 : 100 + Math.random() * 380
+    d.vx += Math.cos(a) * f + vx * .5
+    d.vy += Math.sin(a) * f + vy * .5
+  }
+  assign()
+}
+
+function draggable(p) {
+  let drag
+  const touch = () => p.touched = Date.now()
+  p.el.addEventListener('pointermove', touch)
+  p.el.addEventListener('input', touch)
+  p.el.addEventListener('pointerdown', e => {
+    touch()
+    p.el.style.zIndex = ++topZ
+    if (e.target.closest('button,textarea')) return
+    drag = { dx: e.clientX - p.x, dy: e.clientY - p.y, x: e.clientX, y: e.clientY, t: performance.now(), vx: 0, vy: 0 }
+    p.el.setPointerCapture(e.pointerId)
+  })
+  p.el.addEventListener('pointermove', e => {
+    if (!drag) return
+    const now = performance.now(), dt = Math.max(8, now - drag.t) / 1000
+    drag.vx = drag.vx * .6 + (e.clientX - drag.x) / dt * .4
+    drag.vy = drag.vy * .6 + (e.clientY - drag.y) / dt * .4
+    Object.assign(drag, { x: e.clientX, y: e.clientY, t: now })
+    p.free = { x: e.clientX - drag.dx, y: e.clientY - drag.dy }
+  })
+  const end = () => {
+    if (!drag) return
+    const { vx, vy, t } = drag
+    drag = null
+    if (performance.now() - t < 80 && Math.hypot(vx, vy) > 1300) {
+      p.vx = vx; p.vy = vy; p.thrown = true
+      dismiss(p, vx, vy)
+    }
+  }
+  p.el.addEventListener('pointerup', end)
+  p.el.addEventListener('pointercancel', end)
+}
+
+function layout() {
+  const flow = panels.filter(p => !p.free), gap = 34, maxW = W - 40, maxH = H - 230
+  const size = p => p.size || TYPES[p.type].size
+  let k = 1, rows
+  for (; k > .4; k -= .05) {
+    rows = [[]]
+    let x = 0
+    for (const p of flow) {
+      const w = size(p)[0] * k + gap
+      if (x + w - gap > maxW && x) { rows.push([]); x = 0 }
+      rows.at(-1).push(p); x += w
+    }
+    const tall = rows.reduce((s, r) => s + Math.max(0, ...r.map(p => size(p)[1] * k)) + gap, -gap)
+    if (tall <= maxH && flow.every(p => size(p)[0] * k <= maxW)) { rows.tall = tall; break }
+    rows.tall = tall
+  }
+  let y = 30 + Math.max(0, (maxH - rows.tall) / 2)
+  for (const r of rows) {
+    const h = Math.max(0, ...r.map(p => size(p)[1] * k))
+    let x = (W - r.reduce((s, p) => s + size(p)[0] * k + gap, -gap)) / 2
+    for (const p of r) {
+      const w = size(p)[0] * k
+      p.tx = x + w / 2; p.ty = y + h / 2; p.k = k
+      x += w + gap
+    }
+    y += h + gap
+  }
+  for (const p of panels) if (p.free) { p.tx = p.free.x; p.ty = p.free.y; p.k ??= 1 }
+}
+
+/* ---------- particles ---------- */
+const N = 2800
+const dots = Array.from({ length: N }, () => ({
+  x: innerWidth / 2 + (Math.random() - .5) * innerWidth, y: innerHeight / 2 + (Math.random() - .5) * innerHeight,
+  vx: 0, vy: 0, owner: 0, u: 0, seed: Math.random(), pull: 40 + Math.random() * 70, a: 0, hot: 0,
+}))
+
+function assign() {
+  const share = panels.length ? Math.floor(N * .8 / Math.max(2, panels.length)) : 0
+  const quota = new Map(panels.map(p => [p.id, share])), groups = new Map([[0, []]])
+  panels.forEach(p => groups.set(p.id, []))
+  const pool = []
+  for (const d of dots) {
+    const g = d.owner && groups.get(d.owner)
+    g && g.length < quota.get(d.owner) ? g.push(d) : pool.push(d)
+  }
+  for (const p of panels) {
+    const g = groups.get(p.id)
+    while (g.length < share) { const d = pool.pop(); d.owner = p.id; g.push(d) }
+  }
+  pool.forEach(d => { d.owner = 0; groups.get(0).push(d) })
+  for (const g of groups.values()) g.forEach((d, i) => d.u = i / g.length)
+}
+
+const GOLD = Math.PI * (3 - Math.sqrt(5))
+function sphere(u, n, r, spin, out) {
+  const y = 1 - 2 * u, q = Math.sqrt(1 - y * y), a = u * n * GOLD + spin
+  out.x = Math.cos(a) * q * r; out.y = y * r; out.z = Math.sin(a) * q
+}
+function frame(u, w, h, r, out) {
+  const a = w - 2 * r, b = h - 2 * r, c = Math.PI * r / 2
+  let d = u * 2 * (a + b + 2 * c)
+  const corner = (cx, cy, from) => { const t = from + d / r; out.x = cx + Math.cos(t) * r; out.y = cy + Math.sin(t) * r }
+  const X = w / 2, Y = h / 2
+  if (d < a) { out.x = -X + r + d; out.y = -Y; return } d -= a
+  if (d < c) return corner(X - r, -Y + r, -Math.PI / 2); d -= c
+  if (d < b) { out.x = X; out.y = -Y + r + d; return } d -= b
+  if (d < c) return corner(X - r, Y - r, 0); d -= c
+  if (d < a) { out.x = X - r - d; out.y = Y; return } d -= a
+  if (d < c) return corner(-X + r, Y - r, Math.PI / 2); d -= c
+  if (d < b) { out.x = -X; out.y = Y - r - d; return } d -= b
+  corner(-X + r, -Y + r, Math.PI)
+}
+
+const at = { x: 0, y: 0, z: 0, a: 1, hot: 0 }
+function target(d, p, t) {
+  const { u, seed } = d
+  at.a = .75; at.hot = 0
+  if (!p) {
+    const breathe = 1 + Math.sin(t * .9) * .04 + Math.sin(u * 9 + t * 1.3) * .025
+    sphere(u, N, orb.r * breathe, t * .25, at)
+    at.a = .3 + .55 * (at.z + 1) / 2
+    at.x += orb.x; at.y += orb.y
+    return
+  }
+  const w = p.w * p.s, h = p.h * p.s, jitter = (seed - .5) * 2.5
+  const ring = (ang, r) => { at.x = Math.sin(ang) * r; at.y = -Math.cos(ang) * r }
+  switch (TYPES[p.type].shape) {
+    case 'clock': {
+      const now = new Date(), R = w / 2
+      if (seed < .3) {
+        const i = Math.floor(u * 997 % 60)
+        ring(i / 60 * TAU, R - (i % 5 ? 5 : 13) * (seed / .3))
+      } else if (seed < .4) {
+        const s = (now.getSeconds() + now.getMilliseconds() / 1000) / 60
+        ring((s - (seed - .3) * 1.6) * TAU, R + 7); at.hot = 1; at.a = 1 - (seed - .3) * 8
+      } else { ring(u * TAU, R + jitter); at.a = .45 }
+      break
+    }
+    case 'timer': {
+      const f = left(p.state) / p.state.ms
+      ring(u * TAU, w / 2 + jitter * (u < f ? 2 : .5))
+      at.hot = u < f || p.state.done ? 1 : 0
+      at.a = u < f ? .95 : p.state.done ? .4 + .5 * Math.sin(t * 5) ** 2 : .15
+      break
+    }
+    case 'globe':
+      sphere(u, N, w / 2 * .92, t * .18, at)
+      at.a = at.z > 0 ? .2 + at.z * .6 : .1
+      break
+    case 'wave': {
+      const v = pad ? (pad.data[Math.floor(u * 1023)] - 128) / 128 : 0, edge = Math.sin(u * Math.PI)
+      at.x = (u - .5) * w
+      at.y = (v * 260 + Math.sin(u * 14 + t * 1.6 + seed * 1.6) * 16) * edge * p.s
+      at.a = .25 + edge * .6; at.hot = seed > .8 ? 1 : 0
+      break
+    }
+    default:
+      frame((u + t * .004) % 1, w, h, 22 * p.s, at)
+      at.x += jitter; at.y += (seed * 7 % 1 - .5) * 2.5
+      if (seed > .93) { at.x *= 1.03; at.y *= 1.05; at.a = .3 }
+  }
+  at.x += p.x; at.y += p.y
+  if (!p.pinned) at.a *= p.o
+}
+
+/* ---------- loop ---------- */
+const spring = (o, key, to, k, c, dt) => {
+  const v = 'v' + key
+  o[v] += ((to - o[key]) * k - o[v] * c) * dt
+  o[key] += o[v] * dt
+}
+
+function globeLabels(p, t) {
+  const R = p.w * p.s / 2 * .92, now = new Date()
+  ctx.font = '12px "Avenir Next",system-ui,sans-serif'
+  for (const c of CITIES) {
+    const a = -c.lon + t * .18, z = Math.sin(a) * Math.cos(c.lat)
+    if (z < .1) continue
+    const x = p.x + Math.cos(a) * Math.cos(c.lat) * R, y = p.y - Math.sin(c.lat) * R
+    ctx.globalAlpha = Math.min(1, z * 2) * p.o
+    ctx.fillStyle = '#ffb765'
+    ctx.beginPath(); ctx.arc(x, y, 3, 0, TAU); ctx.fill()
+    ctx.fillStyle = '#dcebe5'
+    ctx.fillText(`${c.name} ${c.fmt.format(now)}`, x + 8, y + 4)
+  }
+}
+
+let last = performance.now(), lastTick = 0
+function loop(ms) {
+  requestAnimationFrame(loop)
+  const dt = Math.min(.032, (ms - last) / 1000), t = calm ? 0 : ms / 1000, now = Date.now()
+  last = ms
+  if (dt <= 0) return
+
+  const busy = panels.length > 0
+  spring(orb, 'x', W / 2, 60, 13, dt)
+  spring(orb, 'y', busy ? H - 148 : H * .42, 60, 13, dt)
+  spring(orb, 'r', busy ? 26 : Math.min(150, W * .3), 60, 11, dt)
+
+  layout()
+  if (ms - lastTick > 200) { lastTick = ms; panels.forEach(p => TYPES[p.type].tick?.(p)) }
+  for (const p of [...panels]) {
+    const age = now - p.touched, keep = p.pinned || TYPES[p.type].busy?.(p) || p.el.contains(document.activeElement)
+    if (keep) { if (age > FADE_AFTER / 2) p.touched = now - FADE_AFTER / 2 }
+    else if (age > FADE_AFTER) { dismiss(p); continue }
+    const [w, h] = p.size || TYPES[p.type].size, stiff = p.free ? 500 : 110, soft = p.free ? 38 : 15
+    spring(p, 'x', p.tx, stiff, soft, dt); spring(p, 'y', p.ty, stiff, soft, dt)
+    spring(p, 'w', w, 130, 17, dt); spring(p, 'h', h, 130, 17, dt)
+    spring(p, 's', p.k, 130, 15, dt)
+    spring(p, 'o', keep ? 1 : 1 - .6 * Math.max(0, age / FADE_AFTER - .6) / .4, 60, 14, dt)
+  }
+  for (const p of leaving) {
+    if (p.thrown) { p.x += p.vx * dt; p.y += p.vy * dt }
+    spring(p, 'o', 0, 160, 25, dt); spring(p, 's', p.k * .9, 100, 20, dt)
+  }
+  for (const p of [...panels, ...leaving]) {
+    p.el.style.width = p.w + 'px'; p.el.style.height = p.h + 'px'
+    p.el.style.opacity = Math.max(0, Math.min(1, p.o))
+    p.el.style.transform = `translate(${p.x - p.w / 2}px,${p.y - p.h / 2}px) scale(${p.s})`
+  }
+
+  pad?.analyser.getByteTimeDomainData(pad.data)
+  ctx.clearRect(0, 0, W, H)
+  ctx.globalCompositeOperation = 'lighter'
+  const byId = new Map(panels.map(p => [p.id, p]))
+  for (const d of dots) {
+    target(d, byId.get(d.owner), t)
+    const dx = at.x - d.x, dy = at.y - d.y, far = Math.hypot(dx, dy)
+    if (calm) { d.x = at.x; d.y = at.y; d.vx = d.vy = 0 }
+    else {
+      const swirl = far > 40 ? (d.seed - .3) * 1.1 : 0, drag = Math.exp(-dt * 11)
+      d.vx = (d.vx + (dx - dy * swirl) * d.pull * dt) * drag
+      d.vy = (d.vy + (dy + dx * swirl) * d.pull * dt) * drag
+      d.x += d.vx * dt; d.y += d.vy * dt
+    }
+    d.a += (at.a - d.a) * .12; d.hot += (at.hot - d.hot) * .1
+    ctx.globalAlpha = Math.max(0, d.a)
+    ctx.fillStyle = d.hot > .5 ? '#ffb765' : '#bfe0d5'
+    const speed = Math.hypot(d.vx, d.vy)
+    if (speed > 160) {
+      ctx.strokeStyle = ctx.fillStyle
+      ctx.globalAlpha *= .6
+      ctx.beginPath(); ctx.moveTo(d.x, d.y); ctx.lineTo(d.x - d.vx * .022, d.y - d.vy * .022); ctx.stroke()
+    } else {
+      const z = 1 + d.seed * .9
+      ctx.fillRect(d.x - z / 2, d.y - z / 2, z, z)
+    }
+  }
+  ctx.globalCompositeOperation = 'source-over'
+  panels.filter(p => p.type === 'world').forEach(p => globeLabels(p, t))
+  ctx.globalAlpha = 1
+}
+
+/* ---------- requests ---------- */
+function maths(text) {
+  const expr = text.replace(/^(calc(ulate)?|what( i|’|')?s)\s+/, '').replace(/[?=]+$/, '').trim()
+  const js = expr.replace(/%\s*of\s*/g, '/100*').replace(/[x×]/g, '*').replace(/÷/g, '/').replace(/\^/g, '**').replace(/,/g, '')
+  if (!/^[\d\s.+\-*/()]+$/.test(js) || !/\d\s*[+\-*/]+\s*[\d(.-]/.test(js)) return
+  try {
+    const v = Function(`"use strict";return (${js})`)()
+    if (Number.isFinite(v)) return { expr, result: String(+v.toPrecision(10)) }
+  } catch {}
+}
+
+function one(raw) {
+  const text = raw.trim(), q = text.toLowerCase()
+  const has = re => re.test(q)
+  let m
+  if (has(/^(show |open )?(my )?notes$/)) {
+    const old = past.filter(p => p.type === 'note' && p.state.text)
+    past = past.filter(p => p.type !== 'note')
+    old.forEach(p => summon('note', p.state))
+    if (!old.length) say('No other notes yet')
+    return true
+  }
+  if ((m = text.match(/^(?:new |add |take )?(?:a )?(?:notes?|write)\b[:\s]*(.*)$/is))) return summon('note', { text: m[1] })
+  const sum = maths(q)
+  if (sum) return summon('calc', sum)
+  if (has(/\b(clear|dismiss|go away|close|hide)\b/)) { [...panels].forEach(p => p.pinned || dismiss(p)); return true }
+  if (has(/^(go |bring (it |that )?)?back$|\bundo\b/)) {
+    const p = past.pop()
+    return p ? summon(p.type, p.state) : (say('Nothing to bring back yet'), true)
+  }
+  if (has(/\bfocus\b/)) {
+    ;[...panels].forEach(p => p.pinned || dismiss(p))
+    summon('timer', { ms: 25 * 60000 })
+    return summon('sound')
+  }
+  if (has(/\b(timer|countdown|remind)\b/) || has(/^\d+(\.\d+)?\s*(s|sec|m|min|h|hour)/)) {
+    m = q.match(/(\d+(?:\.\d+)?)\s*(s|h)?/)
+    const n = m ? +m[1] : 5
+    const ms = Math.min(n * ({ s: 1000, h: 3600000 }[m?.[2]] || 60000), 86400000)
+    if (ms <= 0) return
+    return summon('timer', { ms })
+  }
+  if (has(/\b(world|globe|earth|time ?zones?)\b/)) return summon('world')
+  if (has(/\b(calendar|month|week|date|day|today)\b/)) return summon('calendar')
+  if (has(/\b(time|clock)\b/)) return summon('clock')
+  if (has(/\b(music|sound|ambient|play)\b/)) return summon('sound')
+  if (has(/\b(help|what can you do|commands)\b/)) return summon('help')
+}
+
+function run(text) {
+  // A note keeps everything after it, including "and"
+  const at = text.search(/(^|\band\s+|;\s*)(new |add |take )?(a )?(note|write)\b/i)
+  const head = at < 0 ? text : text.slice(0, at), note = at < 0 ? '' : text.slice(at).replace(/^(and\s+|;\s*)/i, '')
+  const parts = [...head.split(/\s+and\s+|\s*;\s*/i), note]
+  const missed = parts.filter(s => s.trim() && !one(s))
+  if (missed.length) { orb.vr += 700; say(`I can’t do “${missed[0].trim()}” yet. Try “help”.`) }
+  else say('')
+}
+
+$('#bar').onsubmit = e => { e.preventDefault(); const v = ask.value; ask.value = ''; if (v.trim()) run(v) }
+addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    const p = panels.filter(p => !p.pinned).sort((a, b) => b.touched - a.touched)[0]
+    if (p) dismiss(p)
+  } else if (e.key.length === 1 && e.key !== ' ' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.target.closest?.('input,textarea')) ask.focus()
+})
+function resize() {
+  W = innerWidth; H = innerHeight
+  const d = Math.min(2, devicePixelRatio || 1)
+  canvas.width = W * d; canvas.height = H * d
+  ctx.setTransform(d, 0, 0, d, 0, 0)
+}
+addEventListener('resize', resize)
+resize()
+orb.x = W / 2; orb.y = H * .42
+assign()
+store.get('notes', []).filter(Boolean).forEach(text => past.push({ type: 'note', state: { text } }))
+requestAnimationFrame(loop)
+</script>
+</body>
+</html>

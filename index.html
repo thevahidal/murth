@@ -1,0 +1,1367 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Murth OS</title>
+<style>
+:root{--ice:#dcebe5;--dim:#9bb0a8;--amber:#ffb765;color-scheme:dark}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;overflow:hidden;background:#050709;color:var(--ice);font:300 15px/1.45 "Avenir Next","Segoe UI",system-ui,sans-serif}
+canvas{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
+#stage{position:fixed;inset:0;perspective:1100px;overflow:hidden}
+.thing{position:absolute;left:0;top:0;touch-action:none;user-select:none;-webkit-user-select:none;cursor:grab}
+.thing:active{cursor:grabbing}
+.thing.none{pointer-events:none}
+.thing iframe{position:absolute;inset:14px;width:calc(100% - 28px);height:calc(100% - 28px);border:0;background:none;pointer-events:auto;transition:opacity .35s,filter .35s}
+.thing iframe.away{opacity:0;filter:blur(10px)}
+.dragging iframe{pointer-events:none!important}
+#bar{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);width:min(620px,calc(100% - 32px));text-align:center;z-index:9999}
+#ask{width:100%;text-align:center;font:inherit;font-size:21px;color:inherit;background:none;border:0;outline:0;padding:8px;caret-color:var(--amber)}
+#ask::placeholder{color:var(--dim)}
+#voice[hidden]{display:none}
+#voice:not([hidden]){display:flex;justify-content:center;gap:4px;height:34px}
+#voice button{font:inherit;font-size:14px;color:var(--dim);background:none;border:0;padding:4px 12px;cursor:pointer;transition:color .2s}
+#voice button:hover{color:var(--ice)}
+#voice button:focus-visible{outline:1px solid var(--amber);border-radius:6px}
+#mic.on{color:var(--amber)}
+#say{min-height:24px;color:var(--dim);text-shadow:0 0 12px #000}
+#words{position:fixed;left:0;top:0;margin:0;pointer-events:none;z-index:9998;white-space:pre-line;text-wrap:balance;line-height:1.25;text-shadow:0 0 18px #000,0 0 6px #000}
+#words span{display:inline-block}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<main id="stage"></main>
+<p id="words" role="status" dir="auto"></p>
+<form id="bar">
+  <input id="ask" aria-label="Ask for anything" placeholder="Ask for anything" autocomplete="off" dir="auto" autofocus>
+  <div id="voice" hidden><button type="button" id="mic" aria-pressed="false">Talk</button><button type="button" id="wake"></button><button type="button" id="lang"></button></div>
+  <p id="say" role="status" dir="auto"></p>
+</form>
+<script>
+const $ = s => document.querySelector(s)
+const canvas = $('#c'), stage = $('#stage'), ask = $('#ask')
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches
+const TAU = Math.PI * 2, N = matchMedia('(pointer: coarse)').matches ? 45000 : 90000, SLOTS = 16, DEPTH = 1100
+const rnd = (a = 1) => (Math.random() - .5) * 2 * a
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v))
+let W, H, sayTimer, stamp = 0, fire = 0
+function say(text) {
+  const el = $('#say'), old = el.textContent
+  clearTimeout(sayTimer)
+  if (text === old) return
+  el.textContent = text
+  if (text) sayTimer = setTimeout(() => say(''), 9000)
+  if (calm) return
+  if (old && text) scatter(spots(melt(el, old, 620, false)))
+  else if (text) { el.animate([{ opacity: 0, filter: 'blur(6px)' }, { opacity: 1, filter: 'blur(0)' }], { duration: 480, delay: FORM, fill: 'backwards' }); spell(glyphs(el)) }
+  else { el.textContent = old; const was = glyphs(el); el.textContent = ''; scatter(spots(was)) }
+}
+
+/* ---------- the matter the agent starts with ---------- */
+const SEED = [
+  { op: 'set', id: 'field', full: true, share: .18, alpha: .5, drag: 'none', label: 'background dust', glsl: 'p = vec3(fract(r.xy + t*0.004*(0.4+r.w))*2.6-1.3, r.z*1.6-1.1); c.rgb = mix(c.rgb, vec3(1.0,0.65,0.35), step(0.9, r.w)); c.a *= 0.4+0.6*sin(t+r.w*90.0)*sin(t*0.7+r.w*50.0);' },
+  { op: 'set', id: 'core', x: 0, y: .16, w: 460, h: 460, spin: [0, .15, 0], label: 'orb', glsl: 'if (r.w < 0.14) { float k = step(0.07, r.w); float a = r.x*TAU + t*(0.5+0.2*k); p = vec3(cos(a), (r.y-0.5)*0.04, sin(a))*(0.86+0.12*k); p.xy *= rot(0.5-1.4*k); c.rgb = mix(vec3(1.0,0.6,0.25), c.rgb, k); } else { vec3 d = ball(r.xy); float n = noise(d*2.4+t*0.35)-0.5 + 0.4*(noise(d*6.0-t*0.6)-0.5); p = d*0.58*(1.0+n*(0.45+pulse*0.9)+pulse*0.1); c.rgb = mix(c.rgb, vec3(1.0,0.5,0.2), smoothstep(0.12,0.4,n)); if (r.w < 0.4) { p *= sqrt(r.z)*0.8; c *= vec4(0.4,0.7,1.0,0.5); } }' },
+]
+
+/* ---------- shaders ---------- */
+const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' })
+if (!gl) { $('#say').textContent = 'This browser has no WebGL 2, so Murth OS can’t draw here.'; throw Error('WebGL 2 is required') }
+const HDR = !!gl.getExtension('EXT_color_buffer_float')
+const HEAD = `#version 300 es
+precision highp float;
+precision highp int;
+#define PI 3.14159265
+#define TAU 6.2831853
+`
+const LIB = `
+uniform float now, pulse, kick, level, sparkle; uniform sampler2D uLand; uniform highp sampler2D uCoef; int self;
+// The object's path rebuilt from its first n pairs of spinning circles
+vec2 fourier(float s,float n){ vec2 o=texelFetch(uCoef,ivec2(0,self),0).xy;
+for(int k=1;k<=96;k++){ float w=clamp(n-float(k)+1.,0.,1.); if(w<=0.) break; vec4 c=texelFetch(uCoef,ivec2(k,self),0);
+float a=TAU*float(k)*s,C=cos(a),S=sin(a); o+=w*vec2((c.x+c.z)*C+(c.w-c.y)*S,(c.y+c.w)*C+(c.x-c.z)*S); } return o; }
+float h31(vec3 v){ v=fract(v*.1031); v+=dot(v,v.zyx+31.32); return fract((v.x+v.y)*v.z); }
+float noise(vec3 v){ vec3 i=floor(v),f=fract(v); f=f*f*(3.-2.*f);
+return mix(mix(mix(h31(i),h31(i+vec3(1,0,0)),f.x),mix(h31(i+vec3(0,1,0)),h31(i+vec3(1,1,0)),f.x),f.y),
+mix(mix(h31(i+vec3(0,0,1)),h31(i+vec3(1,0,1)),f.x),mix(h31(i+vec3(0,1,1)),h31(i+vec3(1,1,1)),f.x),f.y),f.z); }
+float fbm(vec3 v){ float s=0.,a=.5; for(int i=0;i<4;i++){ s+=a*noise(v); v=v*2.03+7.; a*=.5; } return s/.9375; }
+mat2 rot(float a){ float s=sin(a),c=cos(a); return mat2(c,s,-s,c); }
+vec3 ball(vec2 r){ float y=1.-2.*r.y,a=r.x*TAU; return vec3(cos(a)*sqrt(max(0.,1.-y*y)),y,sin(a)*sqrt(max(0.,1.-y*y))); }
+vec3 hsv(float h,float s,float v){ return v*mix(vec3(1.),clamp(abs(fract(h+vec3(0.,2./3.,1./3.))*6.-3.)-1.,0.,1.),s); }
+vec3 hand; float solid;
+vec2 bez(vec2 a,vec2 b,vec2 c,float s){ return mix(mix(a,b,s),mix(b,c,s),s); }
+float noise(vec2 v){ return noise(vec3(v,0.)); }
+vec3 bez(vec3 a,vec3 b,vec3 c,float s){ return mix(mix(a,b,s),mix(b,c,s),s); }
+// A point on a curved, tapering, slightly gnarled limb from a to c, bending toward b
+vec3 limb(vec3 a,vec3 b,vec3 c,float s,float ang,float ra,float rb){
+  vec3 o=bez(a,b,c,s),d=normalize(mix(b-a,c-b,s)+1e-5),x=normalize(cross(d,abs(d.z)<.9?vec3(0.,0.,1.):vec3(1.,0.,0.))),y=cross(d,x);
+  return o+(cos(ang)*x+sin(ang)*y)*mix(ra,rb,s)*(.8+.5*noise(o*8.+vec3(cos(ang),sin(ang),s)*1.5)); }
+vec3 drift(vec3 v){ return vec3(noise(v),noise(v+31.7),noise(v+67.3))-.5; }
+float land(vec3 d){ d=normalize(d); return texture(uLand,vec2(atan(d.x,d.z)/TAU+.5,.5-asin(clamp(d.y,-1.,1.))/PI)).r>.5?1.:0.; }
+`
+const body = (slot, src) => `void shape${slot}(in vec4 r,in vec4 q,in float t,in vec4 u,in float aspect,inout vec3 p,inout vec4 c){
+#line 1
+${src}
+}
+`
+const IO = `
+layout(location=0) in vec3 aPos; layout(location=1) in vec3 aVel; layout(location=2) in vec4 aQ;
+layout(location=3) in float aSlot; layout(location=4) in vec4 aCol; layout(location=5) in vec4 aR; layout(location=6) in vec4 aTele; layout(location=7) in vec3 aOff;
+uniform vec4 uA[16]; uniform vec4 uB[16]; uniform vec4 uP[16]; uniform mat3 uM[16]; uniform float uT,uThink; uniform vec2 uRes; uniform vec4 uX[16]; uniform vec3 uHand; uniform vec2 uHome;
+// Matter that was just a word, on its way back: aTele holds the colour it had
+float homing(){ return uHome.y>.001&&aTele.w==-uHome.x?uHome.y:0.; }
+// While Murth thinks, some of every form leaves to fly as a flock
+bool strays(int s){ return s!=15 && fract(aR.w*97.31+aR.y*13.7)<uThink*(s==0?.2:.42); }
+vec3 flock(){
+  float s=aR.x,k=uT*1.05-s*(1.5+.5*sin(uT*.31)); vec3 b=ball(aR.yz)*pow(fract(aR.w*41.7),.4);
+  vec3 c=vec3((sin(k*.9)*.27+sin(k*2.1+1.)*.09)*uRes.x,(cos(k*1.15)*.19+sin(k*1.9)*.08-.06)*uRes.y,sin(k*.7)*240.);
+  float w=min(uRes.x,uRes.y)*.11*sin(clamp(s,.03,.97)*PI)*(.75+.45*sin(uT*1.6+s*9.));
+  b.xy*=rot(k*1.4+s*5.); b.y*=.45+.35*sin(k*2.6);
+  return vec3(uRes*.5,0.)+c+b*w*1.6+drift(b*2.+vec3(0.,uT*.5,s*4.))*w*1.2;
+}
+`
+const calls = shapes => `void goal(int s, out vec3 p, out vec4 c){
+  self=s; vec4 bb=uB[s]; hand=vec3((uHand.xy-uA[s].xy)/max(bb.x,1.)*vec2(1.,-1.),uHand.z); solid=uX[s].w; p=aQ.xyz+vec3(0.,0.,(aR.z-.5)*.05)*aQ.w; c=vec4(aCol.rgb,1.);
+  switch(s){ ${shapes.map(s => `case ${s}: shape${s}(aR,aQ,uT,uP[s],uB[s].y/max(uB[s].x,1.),p,c); break;`).join('\n')} default: break; }
+  if(!(dot(p,p)<1e6)) p=vec3(0.);
+  // Natural irregularity: gentle bends, a soft fringe and uneven density
+  float og=uX[s].z*(aQ.w>.5?.1:1.);
+  if(og>.001&&bb.w<.5){
+    vec3 fringe=ball(fract(aR.xy*vec2(91.7,57.3)));
+    p+=drift(p*1.6+vec3(0.,uT*.13,float(s)*5.))*.2*og+drift(p*5.5+vec3(uT*.1,0.,3.))*.055*og+fringe*pow(fract(aR.z*133.1),7.)*.16*og;
+    c.a*=mix(1.,.45+1.15*noise(p*4.5+9.),min(1.,og*1.6));
+  }
+}
+`
+const STEP = `
+uniform float uDt,uStamp,uCalm,uFlow; uniform vec3 uMouse; uniform vec4 uBoom; uniform vec4 uGrab; uniform float uHeal;
+out vec3 oPos; out vec3 oVel; out vec3 oOff;
+vec3 flow(vec3 p){ p*=.006; return vec3(sin(p.y*1.7+uT*.7)+cos(p.z*2.1-uT*.5),sin(p.z*1.9+uT*.6)+cos(p.x*1.6+uT*.4),sin(p.x*2.2-uT*.5)+cos(p.y*1.8+uT*.8)); }
+// How a new form arrives: m runs from 1 to 0
+vec3 warp(vec3 g,float m,int style){
+  float e=m*m*(3.-2.*m),l=length(g);
+  if(style==1){ g.xz*=rot(e*(11.-5.*l)); g.xy*=rot(e*e*4.); return g*(1.-.75*sin(m*PI)*e)+vec3(0.,(aR.x-.5)*e*1.6,0.); }
+  if(style==2) return mix(g,g*.32/max(dot(g,g),.05),e)*(1.+.3*sin(e*9.+l*6.)*e);
+  if(style==3){ vec3 k=floor(g*3.5),h=vec3(h31(k+3.),h31(k+17.),h31(k+41.))-.5; vec3 q=g-(k+.5)/3.5; q.xy*=rot(e*h.x*16.); q.yz*=rot(e*h.y*16.); return (k+.5)/3.5+q*(1.-.4*e)+h*e*3.4; }
+  if(style==4){ float d=smoothstep(0.,1.,e*1.7-aR.x*.7); return g+vec3((noise(g*3.+uT)-.5)*1.4*d,-d*(.5+1.3*noise(vec3(g.xz*5.,1.))),(noise(g*3.-uT)-.5)*d); }
+  vec3 o=vec3(0.);
+  for(int i=1;i<=6;i++){ float k=float(i),w=smoothstep(0.,1.,e*(1.+k*.35)-.1*k); o+=w/k*vec3(sin(k*(g.y*3.1+uT*.9)+k*k),sin(k*(g.z*2.7-uT*.7)+k*2.),sin(k*(g.x*3.3+uT*.8)+k*4.)); }
+  return g*(1.-.55*e)+o*.62*e;
+}
+void main(){
+  int s=int(aSlot); vec3 g; vec4 c; goal(s,g,c);
+  if(uX[s].x>.001) g=warp(g,uX[s].x,int(uX[s].y));
+  vec4 b=uB[s]; oOff=aOff;
+  if(s==15||s==0||b.w>.5) oOff*=exp(-uDt*2.);
+  else {
+    if(uGrab.w>0.){ // clay: matter near the hand moves with it, and stays
+      vec2 q=uRes*.5+(aPos.xy-uRes*.5)*1100./(1100.-min(aPos.z,900.)); float near=exp(-dot(q-uGrab.xy-uMouse.xy*0.,q-uGrab.xy)/(2.*uGrab.z*uGrab.z));
+      vec3 pull=transpose(uM[s])*vec3(uHand.xy-uGrab.xy,0.)/b.x; oOff+=vec3(pull.x,-pull.y,pull.z)*near; }
+    oOff*=exp(-uDt*(uHeal+4.*smoothstep(0.,.3,uX[s].x)));
+    g+=oOff;
+  }
+  if(s<15) g*=1.+kick*.045*(.4+aR.w); g*=vec3(b.x,-(b.w>.5?b.y:b.x),b.x);
+  bool stray=strays(s); vec3 to=stray?flock():uM[s]*g+uA[s].xyz,p=aPos,v=aVel; float seed=aR.x;
+  if(uStamp>0.&&aTele.w==uStamp){ p=aTele.xyz; v=aTele.z==.25?vec3(0.):vec3((seed-.5)*160.,-60.-aR.y*220.,(aR.z-.5)*300.); }
+  vec3 d=to-p; float far=length(d);
+  if(uCalm>.5||(b.w>.5&&!stray&&far>uRes.x&&uThink<.02)){ oPos=to; oVel=vec3(0.); return; }
+  float k=s==15?190.+seed*130.:22.+seed*62.;
+  float hm=homing(); k*=1.-.86*smoothstep(0.,.5,hm);
+  vec3 f=d*k+flow(p+seed*60.)*min(far,260.)*(s==15?9.:17.)*uFlow*(1.-.6*hm);
+  f+=vec3(-d.y,d.x,0.)*7.*hm*(.4+seed);
+  vec2 m=p.xy-uMouse.xy; float r=length(m)+.01,near=exp(-r*r/9000.)*step(abs(p.z),260.)*(1.-uHand.z);
+  f.xy+=m/r*near*min(uMouse.z,2500.)*3.6; f.z+=near*(aR.y-.3)*min(uMouse.z,2500.)*3.;
+  if(uBoom.w>0.){ vec3 e=p-vec3(uBoom.xy,0.); float l=length(e)+1.; v+=(e/l+(aR.xyz-vec3(.5,.5,.2))*1.4)*uBoom.w*(.3+aR.y)*smoothstep(uBoom.z,uBoom.z*.3,l); }
+  v=(v+f*uDt)*exp(-uDt*(s==15?21.:8.5));
+  oVel=v; oPos=p+v*uDt;
+}`
+const DRAW = `
+uniform float uDpr,uGain; out vec4 vCol;
+void main(){
+  int s=int(aSlot); vec3 g; vec4 c; goal(s,g,c); vec4 b=uB[s];
+  float zz=min(aPos.z,900.),f=${DEPTH}./(${DEPTH}.-zz),size=(1.15+aR.y*.75)*f,a=clamp(c.a,0.,4.)*uA[s].w*b.z;
+  vec2 q=uRes*.5+(aPos.xy-uRes*.5)*f;
+  if(b.w>.5){ float o=1.+abs(zz)/170.; size*=o; a*=1.8/(o*o); }
+  else a*=mix(.3,1.12,smoothstep(-b.x*.6,b.x*.4,aPos.z-uA[s].z));
+  if(strays(s)){ a=mix(a,.34,min(1.,uThink*2.)); c.rgb=mix(c.rgb,mix(vec3(.55,.9,.85),vec3(1.,.72,.42),aR.x),.55); size=(1.15+aR.y*.75)*f; }
+  float hm=homing(); if(hm>0.){ c.rgb=mix(c.rgb,aTele.rgb,smoothstep(0.,.6,hm)); a=mix(a,.75,smoothstep(0.,.7,hm)); }
+  float v=length(aVel); vec3 col=mix(clamp(c.rgb,0.,4.),vec3(1.,.85,.65),smoothstep(700.,2400.,v)*.45); a*=1.+smoothstep(200.,1500.,v)*.8;
+  vCol=vec4(col*a*uGain,1.);
+  gl_Position=vec4(q/uRes*vec2(2.,-2.)+vec2(-1.,1.),0.,1.);
+  gl_PointSize=clamp(size*uDpr,1.,60.);
+}`
+const DOT = HEAD + `in vec4 vCol; out vec4 o; void main(){ float d=length(gl_PointCoord-.5); o=vec4(vCol.rgb*smoothstep(.55,.15,d),0.); }`
+const QUAD = HEAD + `out vec2 uv; void main(){ uv=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(uv*2.-1.,0.,1.); }`
+const FADE = HEAD + `uniform float uFade; out vec4 o; void main(){ o=vec4(0.,0.,0.,uFade); }`
+const BLUR = HEAD + `in vec2 uv; out vec4 o; uniform sampler2D uTex; uniform vec2 uDir;
+void main(){ vec3 c=texture(uTex,uv).rgb*.227; vec2 a=uDir*1.385,b=uDir*3.231;
+c+=(texture(uTex,uv+a).rgb+texture(uTex,uv-a).rgb)*.316+(texture(uTex,uv+b).rgb+texture(uTex,uv-b).rgb)*.0703; o=vec4(c,1.); }`
+const FINAL = HEAD + `in vec2 uv; out vec4 o; uniform sampler2D uTex,uNear,uWide; uniform float uShift,uGlow; uniform vec3 uTint;
+void main(){ vec2 d=(uv-.5)*(.0012+uShift*.006);
+vec3 c=vec3(texture(uTex,uv+d).r,texture(uTex,uv).g,texture(uTex,uv-d).b);
+c+=(texture(uNear,uv).rgb*.75+texture(uWide,uv).rgb*1.1)*uGlow;
+c=1.-exp(-c*1.35); c+=uTint*(1.35-length(uv-.5)*1.1);
+c+=(fract(sin(dot(uv,vec2(12.9,78.2)))*43758.5)-.5)/255.; o=vec4(c,1.); }`
+
+function program(vs, fs, outs) {
+  const pr = gl.createProgram(), made = []
+  const fail = log => { made.forEach(s => gl.deleteShader(s)); gl.deleteProgram(pr); throw Error(String(log).trim().slice(0, 500)) }
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const sh = gl.createShader(type)
+    made.push(sh)
+    gl.shaderSource(sh, src); gl.compileShader(sh)
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) fail(gl.getShaderInfoLog(sh))
+    gl.attachShader(pr, sh)
+  }
+  if (outs) gl.transformFeedbackVaryings(pr, outs, gl.INTERLEAVED_ATTRIBS)
+  gl.linkProgram(pr)
+  if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) fail(gl.getProgramInfoLog(pr))
+  made.forEach(s => gl.deleteShader(s))
+  const at = {}
+  return { use: () => gl.useProgram(pr), u: n => at[n] ??= gl.getUniformLocation(pr, n), free: () => gl.deleteProgram(pr) }
+}
+const NOFRAG = HEAD + 'out vec4 o; void main(){ o=vec4(0.); }'
+const pFade = program(QUAD, FADE), pBlur = program(QUAD, BLUR), pFinal = program(QUAD, FINAL)
+let pStep, pDraw
+const LINE = `if (r.w < mix(1.0, 0.38, solid)) { p = vec3(fourier(r.x, 96.0) + (r.yz-0.5)*0.014, (r.y-0.5)*0.05); c.a *= 0.5 + 1.5*pow(fract(r.x-t*0.09), 7.0); }
+else { float k = sqrt(q.z*(2.0-q.z)), side = r.z < 0.5 ? -1.0 : 1.0; p = vec3(q.xy + (r.yz-0.5)*0.012, side*k*0.36*solid); vec3 m = normalize(vec3(normalize(q.xy+1e-4)*(1.0-k), side*(k+0.15))); c.a *= 0.22 + 1.5*pow(max(0.0, dot(m, normalize(vec3(-0.5,0.7,0.6)))), 1.5) + 0.5*(1.0-k); }`
+const source = o => o.glsl || (o.path ? LINE : '')
+function compile(list) {
+  const withShape = list.filter(source)
+  const src = HEAD + LIB + IO + withShape.map(o => body(o.slot, source(o))).join('') + calls(withShape.map(o => o.slot))
+  const a = program(src + STEP, NOFRAG, ['oPos', 'oVel', 'oOff']), b = program(src + DRAW, DOT)
+  pStep?.free(); pDraw?.free()
+  pStep = a; pDraw = b
+}
+
+/* ---------- buffers ---------- */
+const quad4 = () => new Float32Array(N * 4)
+const qData = quad4(), teleData = quad4(), colData = new Uint8Array(N * 4), slotData = new Float32Array(N), start = new Float32Array(N * 9)
+for (let i = 0; i < N; i++) {
+  const a = Math.random() * TAU, r = 300 + Math.random() * innerWidth
+  start.set([innerWidth / 2 + Math.cos(a) * r, innerHeight / 2 + Math.sin(a) * r, rnd(600), -Math.sin(a) * 1500, Math.cos(a) * 1500, 0], i * 9)
+}
+const buffer = (data, use = gl.DYNAMIC_DRAW) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, use); return b }
+const bQ = buffer(qData), bSlot = buffer(slotData), bCol = buffer(colData), bTele = buffer(teleData)
+const rData = quad4().map(Math.random), bR = buffer(rData, gl.STATIC_DRAW)
+const swap = [0, 1].map(() => {
+  const vao = gl.createVertexArray(), buf = buffer(start, gl.DYNAMIC_COPY), tf = gl.createTransformFeedback()
+  gl.bindVertexArray(vao)
+  const attr = (b, loc, n, type = gl.FLOAT, norm = false, stride = 0, off = 0) => {
+    gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, n, type, norm, stride, off)
+  }
+  attr(buf, 0, 3, gl.FLOAT, false, 36, 0); attr(buf, 1, 3, gl.FLOAT, false, 36, 12); attr(buf, 7, 3, gl.FLOAT, false, 36, 24)
+  attr(bQ, 2, 4); attr(bSlot, 3, 1); attr(bCol, 4, 4, gl.UNSIGNED_BYTE, true); attr(bR, 5, 4); attr(bTele, 6, 4)
+  gl.bindVertexArray(null); gl.bindBuffer(gl.ARRAY_BUFFER, null)
+  gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, tf)
+  gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, buf)
+  gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null)
+  gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, null)
+  return { vao, tf, buf }
+})
+const blank = gl.createVertexArray()
+const upload = (b, data) => { gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferSubData(gl.ARRAY_BUFFER, 0, data); gl.bindBuffer(gl.ARRAY_BUFFER, null) }
+const sync = () => { upload(bQ, qData); upload(bSlot, slotData); upload(bCol, colData) }
+
+const landTex = gl.createTexture()
+{
+  const bits = Uint8Array.from(atob('AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD///+AAAB/////gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/////A/Hj///AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/////wf////////f/wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/P///4f//////////4AAAAAAAAgAAAA/wAAAAAAAAH+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/9///gP//////////AAAAAADOf/AAAAAAAAAAAAAAD/gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHAAf8//gA//////////8AAAAAAH/8AAAAAAAAAAAAAAAA/nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD8eP3//j///////////8AAAAAAD/hgAAAAAAAAAAAAAAAAfwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABwAADgH/8AP//////////8AAAAAAAeDgAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAfgAAAHgf/8Af//////////4AAAAAAAGAAAAAAAAAAAgAAAAAAH+AAAAAAAAAAAAAAAAAAAAAAAAAAAAD4fHAfweAAAADgf////////4AAAAAAAAAAAAAAAAAH/AAAAAAT///gAAAABAAAAAAAAAAAAAAAAAAAAAAB//4DjP//gAAAA////////8AAAAAAAAAAAAAAAAD+AAAAAB/////wAAAAH/mAAAAAAAAAAAAAAAAAAAAADwAAAh//AAAAAP///////8AAAAAAAAAAAAAAAAHgAAAAAf////8AAAAAAAAAAAAAAAAAAAAAAAAAAAP/gAAAB+AAAAAAAH///////4AAAAAAAAAAAAAAAA+AAAAAA/////+gAAAAAAAAAAAAAAAAAAAAAAAAAAP/cA8Hz8effAAAAD//////+AAAAAAAAAAAAAAAAB8AAAAB////////4P4AAAAAAAAAAAAAAAAAAAAAAAf7/+8P7g//HAAAAB//////5AAAAAAAAAAAAAAAADwAAPiA//////////8AA/8AAAAAAAAAAAAAAAAAAAPn//8B7g///4AAAD///////AAAAAAAAAAAAAAAAHwAAfP///////////8Ig//wAAAAAAgAAAB8AAAAAAAD//+AH4f///gAAAP/////zgAAAAAAAAAP4AAAAB8AB/n/////////////////fP///8AAAA///8gAAmAAf//4H8B///+AAB///////AAAAAAAAAD/8AAAAAAAA/n//////////////////4AAAAAAAD/////h///wf//h8+A+A//AAAj/////4AAAAAAAAA///4AAAAAPwfv//////////////////AAOAAf//AAAAAAAAAAAGfH//BHA/wB///4AAAAA/////////8AAAAH//8+YBwMAAAAAAAAAAAAAAAAAAAAAAAD//wAAAAAAAAAAH7APgAOB+OAH//gAAAB//////////wAAAAA+PAAAAAMAAAAAAAAAAAAAAAAAAAAAAAAf/8AAAAAAAAAAAAAAAAAB++AB//AAAAH//////////gAAAAAecAAAAAYAAAAAAAAAAAAAAAAAAAAAAAAQ/jAAAAAAAAAAAAAAAABP/8AAf/gAAAf//fx/////+AAAAHAyAAAAABgAAAAAAAAAAAAAAAAAAAAAAAwA8AAAAAAAAAAAAAAAAAA//4B4//gAAP//8AB/////8AB4AD+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA8A/////////////////94D//gAAP//AAAD/+AAAAAH/8H/+Y///////////////////////////////AAAAf///////////////x+AD/4AAH//AAAA/4AAAAAf/8f//f//////////////////////////////8ABwB///////////////+AgAA+8AAD/+AAAAAAAAAAB//x//////////////////////////////////8AAAP///////////////4AOAAHgAAB/4AAAAAAAAAAP//D//////////////////////////////////+AAAf///////////////wAAT+AAAAA/4AAAAAAAAAAf/+B///////////////////////////////n/+AAAAf///////////////gAAD/gAAAAf4AAAAAAAAAAf/+B/////////////////////////////8GP/wAAAAP//vD///////////AAAB/4AAAABwAAAAAAAAAAf//A+P///////////////////////////4A/zAAAAAA/+MAB//////////AAAB/4GAAAAAAAAAAAAAAAf//gAP///////////////////////////wDwAAAAAAA/fAAAf/////////gAAH/8PAAAAAAAAAAAAAAAfH+Af/////////////////////////4ADAHgAAAAAAAA8AAAAf////////wAAB///gAAAAAAAAAAABgAEH8AH/////////////////////////wAAAfAAAAAAAABzgAAAP////////4AAA///wAAAAAAAAAAAD4AAT8Bv/////////////////////////AAAB/wAAAAAAAHAAAAAH/////////wAA///wAAAAAAAAAAAD4ABx8D/////////////////////////8AAAD/gAAAAAAA8AAAAAD/////////8AB///4AAAAAAAAAAAB4ABngD/////////////////////////4AAAH/AAAAAAADAAAAAAB//////////8D///+AAAAAAAAAAAJ8ABkAD/////////////////////////gAAAH/AAAAAAAAAAAAAAA//////////8P////wAAAAAAAAAA8OAB6H//////////////////////////4AAAD8AAAAAAAAAAAAAAMf/////////8H////4AAAAAAAAAB8PAH/////////////////////////////yAAD8AAAAAAAAAAAAAAAP/////////+H////8AAAAAAAAAA8/g//////////////////////////////2AADgAAAAAAAAAAAAAAAH//////////H////8AAAAAAAAABw/w//////////////////////////////2AADgAAAAAAAAAAAAAAAD//////////v////0AAAAAAAAAAAfz//////////////////////////////2AABAAAAAAAAAAAAAAAAF//////////////+YAAAAAAAAAAB8P//////////////////////////////jAAAAAAAAAAAAAAAAAAADv////////////iAcAAAAAAAAAAAAf//////////////////////////////jAAAAAAAAAAAAAAAAAAAA7///////////+cQ/gAAAAAAAAAAD///////////////////////////////mgAAAAAAAAAAAAAAAAAAAB///////////98B/gAAAAAAAAAA////////////////////////////////kAAAAAAAAAAAAAAAAAAAAN////////////4B+wAAAAAAAAAAP///////////////////////////////EAAAAAAAAAAAAAAAAAAAAH///////////v+AAgAAAAAAAAAAH////////n//3//////////////////+GAAAAAAAAAAAAAAAAAAAAH////////////8sAAAAAAAAAAAAD//////+OH/+B//////////////////8EAAAAAAAAAAAAAAAAAAAAH/////////////4AAAAAAAAAAAAD//8///8fv/4F//////////////////4EAAAAAAAAAAAAAAAAAAAAH////////////PAAAAAAAAAAAAAD//8P//wMP/wP//////////////////wGAAAAAAAAAAAAAAAAAAAAH///////////4MAAAAAAAAAAAAAD/+OH//wAD/4P//////////////////gHwAAAAAAAAAAAAAAAAAAAP///////////wAAAAAAAAAAAAA//8APB//gAA/4P/////////////////2AfgAAAAAAAAAAAAAAAAAAAP///////////wAAAAAAAAAAAAA//8Bngf/gAAf8D/////////////////AA6AAAAAAAAAAAAAAAAAAAAP///////////4AAAAAAAAAAAAA//8AD4P/gfAf+C////////////////+AAQAAAAAAAAAAAAAAAAAAAAP///////////AAAAAAAAAAAAAA//gBgeP7n////Af///////////////+AAYAAAAAAAAAAAAAAAAAAAAP//////////4AAAAAAAAAAAAAA//ABgMvY/////D//////////////8/4AAYAAAAAAAAAAAAAAAAAAAAH//////////oAAAAAAAAAAAAAB//ABgGHh/////B//////////////4hwAAYAAAAAAAAAAAAAAAAAAAAH//////////wAAAAAAAAAAAAAB//AAAEDh////+A//////////////gB4AAwAAAAAAAAAAAAAAAAAAAAD//////////AAAAAAAAAAAAAAA/+AABwDw////+A//////////////4B8ABwAAAAAAAAAAAAAAAAAAAAB//////////AAAAAAAAAAAAAAA/8AAwwBA/////g///////////////gcALwAAAAAAAAAAAAAAAAAAAAA//////////gAAAAAAAAAAAAAACAf/wAAAGc//////////////////+A+APgAAAAAAAAAAAAAAAAAAAAA//////////gAAAAAAAAAAAAAACD//4AAAAA//////////////////8AeBfgAAAAAAAAAAAAAAAAAAAAAf/////////AAAAAAAAAAAAAAAH///wAAAAY//////////////////4AYP/AAAAAAAAAAAAAAAAAAAAAAH////////8AAAAAAAAAAAAAAAH///wAAAAA//////////////////8AA7wAAAAAAAAAAAAAAAAAAAAAAB////////4AAAAAAAAAAAAAAAf///4AAAAB//////////////////+AB8AAAAAAAAAAAAAAAAAAAAAAAA////////gAAAAAAAAAAAAAAA/////gDgAB//////////////////+ABwAAAAAAAAAAAAAAAAAAAAAAAA////////AAAAAAAAAAAAAAAB/////4H4AD///////////////////AAgAAAAAAAAAAAAAAAAAAAAAAAAZ//////+AAAAAAAAAAAAAAAB/////8H/nX///////////////////gAAAAAAAAAAAAAAAAAAAAAAAAAAZ/////9+AAAAAAAAAAAAAAAB//////v//////////////////////AAAAAAAAAAAAAAAAAAAAAAAAAAAM////LgHAAAAAAAAAAAAAAAB////////////8f///////////////gAAAAAAAAAAAAAAAAAAAAAAAAAAG///+AADAAAAAAAAAAAAAAAD////////////8P///////////////gAAAAAAAAAAAAAAAAAAAAAAAAAADf//4AADgAAAAAAAAAAAAAAP/////////3//+P//////////////+AAAAAAAAAAAAAAAAAAAAAAAAAAAHH//wAADgAAAAAAAAAAAAAA//////////4///D//////////////+AAAAAAAAAAAAAAAAAAAAAAAAAAABj//wAADkAAAAAAAAAAAAAA//////////4///gj/////////////8AAAAAAAAAAAAAAAAAAAAAAAAAAAAz//wAABgAAAAAAAAAAAAAD//////////8f//oD/////////////8AAAAAAAAAAAAAAAAAAAAAAAAAAAAw//wAAAgAAAAAAAAAAAAAD//////////8P//oYCB///////////4AAAAAAAAAAAAAAAAAAAAAAAAAAAAQ//wAAACAAAAAAAAAAAAAH//////////+P//48AA///////////xAAAAAAAAAAAAAAAAAAAAAAAAAAAAEP/wAAAAAAAAAAAAAAAAAH//////////+H////AAf//////////DAAAAAAAAAAAAAAAAAAAAAAAAAAAAEH/wAAHgAAAAAAAAAAAAAP///////////D////gAP/////////+DAAAAAAAAAAAAAAAAAEAAAAAAAAAAAH/wAAQ8AAAAAAAAAAAAAP///////////j////wAP////v////gAAAAAAAAAAAAAAAAAABAAAAAAAAAAAD/wAcAHAAAAAAAAAAAAAf///////////j////gAH///wH///MAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAH/wB8ABwAAAAAAAAAAAAP///////////h////AAAf//wH//8IAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAH/4B4ACCQAAAAAAAAAAAP///////////g///+AAAf//gD//4MAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAD/8B4AAB8AAAAAAAAAAAP///////////wf//+AAAf/+AB//4YAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//fwADH6wAAAAAAAAAAP///////////wf//4AAAf/8AA//8QABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH//wAAAAAAAAAAAAAAAP///////////4P//wAAAP/4AA//8AABgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB//wAAAAAAAAAAAAAAAP///////////8H//AAAAP/wAA7/+AADgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAe/wAAAAAAAAAAAAAAAP///////////8H/8AAAAP/AAAz//AADgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/wAAAAAAAAAAAAAAP///////////+H/4AAAAH+AAAD//gADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH/4AAAAAAAAAAAAAAf////////////n/AAAAAH+AAAD//gADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/4AAAAAAAAAAAAAAP////////////z8AAAAAD+AAAB//wAB4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH4AAAAAAAAAAAAAAP////////////7gAAAAAD+AAABn/wABIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD4AAgAAAAAAAAAAAP////////////8AAAAAAD+AAABj/wABCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABwABoAAAAAAAAAAAP////////////4AQAAAAB8AAAAh/wAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABwAP+AIAAAAAAAAAD////////////8PwAAAAB8AAABg/AAAaAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4Aff74AAAAAAAAAB//////////////wAAAAA8AAABAOAAIIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMIff/4AAAAAAAAAA//////////////gAAAAA5AAABAMAAQBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP3///4AAAAAAAAAA//////////////gAAAAAzAAABwAAAgDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABj///+AAAAAAAAAAf/////////////gAAAAADgAAAwAAAAfgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD////AAAAAAAAAAP/////////////AAAAAADgAAAQAAAAHgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB////gAAAAAAAAAH/////////////AAAAAABgAAAMAABgCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/////gAAAAAAAAB//Af////////+AAAAAAAAAAAOAADwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/////wAAAAAAAAA8EAf////////8AAAAAAAAAAcPAAHwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/////8AAAAAAAAAAAAA////////8AAAAAAAAAAOPAAPgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/////8AAAAAAAAAAAAAf///////4AAAAAAAAAAHnAAfgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH/////8AAAAAAAAAAAAAf///////wAAAAAAAAAAD3AD/gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH/////+AAAAAAAAAAAAAf///////AAAAAAAAAAAB9gL/gAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/////+AAAAAAAAAAAAA///////+AAAAAAAAAAAA+Af/xCMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf/////+AAAAAAAAAAAAA///////8AAAAAAAAAAAA/Af/iMMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf//////gAAAAAAAAAAAA///////4AAAAAAAAAAAAfAf/gAIIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA///////+AAAAAAAAAAAA///////wAAAAAAAAAAAAPgP/GwA+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA////////AAAAAAAAAAAA///////gAAAAAAAAAAAAPgH+HAAOGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP///////4AAAAAAAAAAAf//////AAAAAAAAAAAAAH4H+HgAGfwAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAf////////wAAAAAAAAAAP/////+AAAAAAAAAAAAAD4BOFg3H/+ACAAAAAAAAAAAAAAAAAAAAAAAAAAAA/////////4AAAAAAAAAAH/////+AAAAAAAAAAAAAB4AAGwAB//gBAAAAAAAAAAAAAAAAAAAAAAAAAAAA/////////+AAAAAAAAAAD/////8AAAAAAAAAAAAAA4AAGQAAP/wCAAAAAAAAAAAAAAAAAAAAAAAAAAAA//////////gAAAAAAAAAD/////8AAAAAAAAAAAAAAYAAAQABD/48IAAAAAAAAAAAAAAAAAAAAAAAAAAA//////////gAAAAAAAAAD/////8AAAAAAAAAAAAAAHAAAAAAB/+AEAAAAAAAAAAAAAAAAAAAAAAAAAAAP/////////wAAAAAAAAAB/////+AAAAAAAAAAAAAAD/AAAAAB/8ABAAAAAAAAAAAAAAAAAAAAAAAAAAAP/////////wAAAAAAAAAB/////8AAAAAAAAAAAAAAAP4AAAAD/OAAIAAAAAAAAAAAAAAAAAAAAAAAAAAH/////////gAAAAAAAAAA/////8AAAAAAAAAAAAAAAAI7xgAAeHAACAAAAAAAAAAAAAAAAAAAAAAAAAAH/////////gAAAAAAAAAB/////+AAAAAAAAAAAAAAAAAAGAAAADgAEAAAAAAAAAAAAAAAAAAAAAAAAAAD/////////AAAAAAAAAAA/////+AAAAAAAAAAAAAAAAACEAAAAB4AAAAAAAAAAAAAAAAAAAAAAAAAAAAD////////+AAAAAAAAAAA//////AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB////////8AAAAAAAAAAA//////AAAAAAAAAAAAAAAAAAAAEAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB////////8AAAAAAAAAAA//////ABAAAAAAAAAAAAAAAAAAf4GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA////////wAAAAAAAAAAB//////ABgAAAAAAAAAAAAAAAAA/wGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA////////wAAAAAAAAAAB//////ADgAAAAAAAAAAAAAAAAR/gGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf///////wAAAAAAAAAAD//////ADgAAAAAAAAAAAAAAAB5/gHgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP///////wAAAAAAAAAAD//////APgAAAAAAAAAAAAAAAD//gHwAAAAgAA//////////////+AAAAAAAAD///////wAAAAAAAAAAD/////+A/AAAAAAAAAAAAAAAAD//4PwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB///////wAAAAAAAAAAD/////8B/AAAAAAAAAAAAAAAAH//+PwAAAAAACAAAAAAAAAAAAAAAAAAAAAAAAf//////wAAAAAAAAAAD/////wB/AAAAAAAAAAAAAAAAf////4AAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAP//////gAAAAAAAAAAD/////gB/AAAAAAAAAAAAAAAAf////4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP//////gAAAAAAAAAAB////+AB+AAAAAAAAAAAAAAAA/////8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP//////gAAAAAAAAAAB////8AB+AAAAAAAAAAAAAAAD/////+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH//////AAAAAAAAAAAA////8AB+AAAAAAAAAAAAAAAf//////AAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAH//////AAAAAAAAAAAA////+AD8AAAAAAAAAAAAAAD///////gAADAAAAAAAAAAAAAAAAAAAAAAAAAAAP/////+AAAAAAAAAAAAf///+AD8AAAAAAAAAAAAAAH///////gAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAP/////8AAAAAAAAAAAAf///+AD8AAAAAAAAAAAAAAP///////4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/////AAAAAAAAAAAAAf///+AD4AAAAAAAAAAAAAAP///////4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP////4AAAAAAAAAAAAAf///+AD4AAAAAAAAAAAAAAf///////+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP////wAAAAAAAAAAAAAP///4ABwAAAAAAAAAAAAAAP////////AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP////gAAAAAAAAAAAAAP///gAAAAAAAAAAAAAAAAAf////////AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP////gAAAAAAAAAAAAAP///wAAAAAAAAAAAAAAAAAf////////AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf////gAAAAAAAAAAAAAP///gAAAAAAAAAAAAAAAAAP////////AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf////gAAAAAAAAAAAAAH///gAAAAAAAAAAAAAAAAAP////////gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf////AAAAAAAAAAAAAAD///gAAAAAAAAAAAAAAAAAH////////gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf////AAAAAAAAAAAAAAB///AAAAAAAAAAAAAAAAAAH////////AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf///+AAAAAAAAAAAAAAB//+AAAAAAAAAAAAAAAAAAH////////AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA////8AAAAAAAAAAAAAAA//8AAAAAAAAAAAAAAAAAAD////////AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf///4AAAAAAAAAAAAAAA//4AAAAAAAAAAAAAAAAAAD//4P////AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf///wAAAAAAAAAAAAAAA//wAAAAAAAAAAAAAAAAAAD/+AB///+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA////gAAAAAAAAAAAAAAA//AAAAAAAAAAAAAAAAAAAD/4AA7//8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA////gAAAAAAAAAAAAAAA+AAAAAAAAAAAAAAAAAAAAH8AAA3//8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA///iAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABwAAAH//4AAAAIAAAAAAAAAAAAAAAAAAAAAAAAB///wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD//wAAAAGAAAAAAAAAAAAAAAAAAAAAAAAB///wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//wAAAACAAAAAAAAAAAAAAAAAAAAAAAAD///wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf/wAAAABAAAAAAAAAAAAAAAAAAAAAAAAD///gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf/AAAAAB0AAAAAAAAAAAAAAAAAAAAAAAD//+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABMAAAAAB8AAAAAAAAAAAAAAAAAAAAAAAD//gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwAAAAAAAAAAAAAAAAAAAAAAAD//gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABwAAAAAAAAAAAAAAAAAAAAAAAD//gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAARAAAAAJgAAAAAAAAAAAAAAAAAAAAAAAH/4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAfAAAAAcAAAAAAAAAAAAAAAAAAAAAAAAF/+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOAAAAA8AAAAAAAAAAAAAAAAAAAAAAAAF/8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOAAAAB4AAAAAAAAAAAAAAAAAAAAAAAAB/4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHwAAAAAAAAAAAAAAAAAAAAAAAAH/4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPAAAAAAAAAAAAAAAAAAAAAAAAAH/gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/AAAAAAAAAAAAAAAAAAAAAAAAAP/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+AAAAAAAAAAAAAAAAAAAAAAAAAH/gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/wAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf/gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAf/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP8ADgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP+AEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACuAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPAAAAAAAAAAAAAAAAAAAAAAAAAH8AAAAAAEAAHwD4AAAHwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA8AAAAAAAAAAAAAAAAAAAAAAAAB//AAAAAAuBBf///x/////4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwAAAAAAAAAAAAAAAAAAAAAAAAf//8/AAA//////////////4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA8AAAAAAAAAAAAAAAAAAAAAEAP/////4AH///////////////4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAZ/AAAAAAAAAAAAAAAAAAAAAPx//////4AP////////////////+AAAAAAAAAAAAAAAAAAAAAAAAAAAAA9/gAAAAAAAAAAAAAACh3+AH////////gP//////////////////8AAAAAAAAAAAAAAAAAAAAAAAAAAAA//wAAAAAAAAAAAAAB//////////////wf////////////////////wAAAAAAAAAAAAAAAAAAAAAAAAAP+/wAAAAAAAAAAHP////////////////g//////////////////////AAAAAAAAAAAAAAAAAAAH8AAAAAw/4AAAAAAAAAAP////////////////////////////////////////AAAAAAAAAAAAAAAAAAA/gA4AAAH/4AAAAAAAAAD////////////////////////////////////////+AAAAAAAAAAAAAAB4GAAf/////P//4AAAAAAAAAP////////////////////////////////////////wAAAAAAAAAAAH/////YAD////////AAAAAAAAAAH///////////////////////////////////////+AAAAAAAAAAGf////////////////8AAAAAAAAAB////////////////////////////////////////4AAAAAAAAAAH////////////////8AAAAAAAAAA/////////////////////////////////////////wAAAAAAAAAA///////////////+AAAAAAAAAAH//////////////////////////////////////////wAAAAAAAB//////////////////4AAAAAAAAB///////////////////////////////////////////4AAAAAADg/////////////////8AAAAAA/gA/////////////////////////////////////////////AAAAAAB4B////////////////8AAAAAB/wA////////////////////////////////////////////wAAAAAAAAAAP///////////////AAAEAH/wAAH/////////////////////////////////////////8AAAAAAAAAAAP////////////////AH8A/8AAAf/////////////////////////////////////////8AAAAAAAAAH///////////////////AAAAAA////////////////////////////////////////////+AAAAAAAAAA////////////////////4AP///////////////////////////////////////////////gAAAAAAAAA/////////////////////P////////////////////////////////////////////////+AAAAAAAAB///////////////////////////////////////////////////////////////////////8AAbv8AAAB///////////////////////////////////////////////////////////////////////74AAAA/7//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'), c => c.charCodeAt(0))
+  const px = Uint8Array.from({ length: 480 * 240 }, (_, i) => bits[i >> 3] & (128 >> (i & 7)) ? 255 : 0)
+  gl.bindTexture(gl.TEXTURE_2D, landTex)
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 480, 240, 0, gl.RED, gl.UNSIGNED_BYTE, px)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+}
+
+const WAVES = 97, coef = new Float32Array(WAVES * SLOTS * 4), coefTo = new Float32Array(WAVES * SLOTS * 4), coefTex = gl.createTexture()
+gl.bindTexture(gl.TEXTURE_2D, coefTex)
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, WAVES, SLOTS, 0, gl.RGBA, gl.FLOAT, coef)
+for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, k, gl.NEAREST)
+
+// SVG path → Fourier coefficients: x, y of circle k in xy, and of circle -k in zw
+function transform(d, w, h) {
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+  path.setAttribute('d', d)
+  let long = 0
+  try { long = path.getTotalLength() } catch {}
+  if (!(long > 0)) throw Error('path is not a drawable SVG path')
+  const M = 512, pts = Array.from({ length: M }, (_, i) => path.getPointAtLength(long * i / M))
+  const xs = pts.map(p => p.x), ys = pts.map(p => p.y), [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)]
+  const f = 1.8 / Math.max(x1 - x0, (y1 - y0) * w / h, 1e-6), out = new Float32Array(WAVES * 4)
+  for (let k = 0; k < WAVES; k++) for (let i = 0; i < M; i++) {
+    const x = (xs[i] - (x0 + x1) / 2) * f / M, y = -(ys[i] - (y0 + y1) / 2) * f / M, a = TAU * k * i / M, c = Math.cos(a), s = Math.sin(a)
+    out[k * 4] += x * c + y * s; out[k * 4 + 1] += y * c - x * s
+    if (k) { out[k * 4 + 2] += x * c - y * s; out[k * 4 + 3] += y * c + x * s }
+  }
+  // The inside, listed along the outline, so each particle keeps its part of the body from one drawing to the next
+  const shape = new Path2D(d), grid = 110, inside = [], cx = (x0 + x1) / 2, cy = (y0 + y1) / 2
+  let deep = 1e-6
+  for (let i = 0; i < grid; i++) for (let j = 0; j < grid; j++) {
+    const x = x0 + (i + Math.random()) / grid * (x1 - x0), y = y0 + (j + Math.random()) / grid * (y1 - y0)
+    if (!pen.isPointInPath(shape, x, y)) continue
+    let best = 1e18, at = 0
+    for (let m = 0; m < M; m += 3) { const q = (xs[m] - x) ** 2 + (ys[m] - y) ** 2; if (q < best) { best = q; at = m } }
+    best = Math.sqrt(best); deep = Math.max(deep, best)
+    inside.push([at, best, (x - cx) * f, -(y - cy) * f])
+  }
+  inside.sort((a, b) => a[0] - b[0] || a[1] - b[1])
+  return { circles: out, inside: inside.map(p => [p[2], p[3], p[1] / deep]) }
+}
+
+let cur = 0, dpr = Math.min(2, devicePixelRatio || 1), scene, near, wide
+function surface(w, h) {
+  const tex = gl.createTexture(), fb = gl.createFramebuffer()
+  w = Math.max(1, w | 0); h = Math.max(1, h | 0)
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex)
+  gl.texImage2D(gl.TEXTURE_2D, 0, HDR ? gl.RGBA16F : gl.RGBA8, w, h, 0, gl.RGBA, HDR ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE, null)
+  for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, k, gl.LINEAR)
+  for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb)
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT)
+  return { tex, fb, w, h, free() { gl.deleteTexture(tex); gl.deleteFramebuffer(fb) } }
+}
+function resize() {
+  W = Math.max(1, innerWidth); H = Math.max(1, innerHeight)
+  for (const s of [scene, ...(near || []), ...(wide || [])]) s?.free()
+  canvas.width = W * dpr; canvas.height = H * dpr
+  scene = surface(W * dpr, H * dpr)
+  near = [0, 1].map(() => surface(W * dpr / 4, H * dpr / 4))
+  wide = [0, 1].map(() => surface(W * dpr / 16, H * dpr / 16))
+}
+
+/* ---------- objects ---------- */
+const things = new Map(), leaving = new Set(), lists = Array.from({ length: SLOTS }, () => [])
+lists[0] = Array.from({ length: N }, (_, i) => i)
+const world = { glow: 1, trail: 1, flow: 1, tint: [5 / 255, 7 / 255, 9 / 255] }, worldTo = { ...world }
+const rgb = hex => {
+  let h = String(hex).replace('#', '')
+  if (h.length === 3) h = [...h].map(x => x + x).join('')
+  if (!/^[0-9a-f]{6}/i.test(h)) throw Error(`Bad colour "${hex}", use #rrggbb`)
+  return [0, 2, 4].map(i => parseInt(h.slice(i, i + 2), 16) / 255)
+}
+
+const pen = document.createElement('canvas').getContext('2d', { willReadFrequently: true })
+function sample(text, weight, size) {
+  const font = `${weight} ${size}px "Avenir Next","Apple Color Emoji","Segoe UI Emoji",system-ui,sans-serif`, lines = text.split('\n')
+  pen.font = font
+  const w = pen.canvas.width = clamp(Math.ceil(Math.max(...lines.map(l => pen.measureText(l).width))) + 20, 1, 4000)
+  const h = pen.canvas.height = Math.min(3000, Math.ceil(size * (.3 + 1.15 * lines.length)))
+  pen.font = font; pen.textAlign = 'center'; pen.textBaseline = 'middle'; pen.fillStyle = '#fff'
+  lines.forEach((l, i) => pen.fillText(l, w / 2, size * (.72 + 1.15 * i)))
+  const px = pen.getImageData(0, 0, w, h).data, pts = []
+  let tinted = false
+  for (let i = 0; i < w * h; i++) if (px[i * 4 + 3] > 110) {
+    const c = [px[i * 4], px[i * 4 + 1], px[i * 4 + 2]]
+    if (Math.max(...c) - Math.min(...c) > 30) tinted = true
+    pts.push([i % w - w / 2, Math.floor(i / w) - h / 2, ...c])
+  }
+  return { pts, w, h, tinted }
+}
+
+function fill(o) {
+  const col = rgb(o.color || '#a6e6d8').map(v => v * 255), ink = o.text ? sample(o.text, '600', o.text.length < 4 ? 220 : o.text.length < 30 ? 120 : 64) : null
+  const f = ink ? 1.9 / Math.max(ink.w, ink.h * o.w / o.h) : 0
+  for (const i of lists[o.slot]) {
+    slotData[i] = o.slot
+    const c = ink?.pts[Math.floor(Math.random() * ink.pts.length)]
+    if (c) qData.set([(c[0] + rnd(.6)) * f, -(c[1] + rnd(.6)) * f, 0, 1], i * 4)
+    else if (o.path && o.inside?.length) { const p = o.inside[Math.floor(rData[i * 4] * o.inside.length)]; qData.set([p[0], p[1], p[2], 1], i * 4) }
+    else qData.fill(0, i * 4, i * 4 + 4)
+    colData.set(c && ink.tinted ? c.slice(2).map(v => 18 + v * .92) : col, i * 4)
+  }
+}
+function deal() {
+  const users = [...things.values()].filter(o => source(o) || o.text), total = users.reduce((s, o) => s + o.share, 0) || 1
+  const quota = Array(SLOTS).fill(0), pool = [], changed = new Set()
+  quota[INK] = inked ? Math.min(16000, Math.max(3000, inked.length * 1.2 | 0)) : 0
+  users.forEach(o => quota[o.slot] = Math.floor((N - quota[INK]) * o.share / total))
+  quota[0] = N - quota.reduce((a, b) => a + b, 0)
+  lists.forEach((l, s) => { if (l.length > quota[s]) for (const i of l.splice(quota[s])) pool.push(i) })
+  for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [pool[i], pool[j]] = [pool[j], pool[i]] }
+  lists.forEach((l, s) => { if (l.length < quota[s]) { for (const i of pool.splice(pool.length - (quota[s] - l.length))) l.push(i); changed.add(s) } })
+  lists[0].forEach(i => slotData[i] = 0)
+  return changed
+}
+
+const NUM = ['x', 'y', 'z', 'w', 'h', 'rx', 'ry', 'rz', 'alpha', 'share', 'organic', 'solid']
+const DOCKS = ['top-left', 'top', 'top-right', 'left', 'right', 'bottom-left', 'bottom', 'bottom-right']
+const MORPHS = ['waves', 'vortex', 'invert', 'shatter', 'melt']
+const SPEC = [...NUM, 'glsl', 'path', 'text', 'html', 'color', 'params', 'spin', 'drag', 'full', 'label', 'dock', 'memo']
+function set(cmd) {
+  const id = String(cmd.id || '')
+  if (!id) throw Error('set needs an id')
+  for (const k of NUM) if (k in cmd && !Number.isFinite(cmd[k])) throw Error(`${id}: ${k} must be a number`)
+  for (const k of ['params', 'spin']) if (k in cmd && !(Array.isArray(cmd[k]) && cmd[k].every(Number.isFinite))) throw Error(`${id}: ${k} must be a list of numbers`)
+  if (cmd.color) rgb(cmd.color)
+  if (cmd.dock && !DOCKS.includes(cmd.dock)) throw Error(`${id}: dock must be one of ${DOCKS.join(', ')}`)
+  if (cmd.morph && !MORPHS.includes(cmd.morph)) throw Error(`${id}: morph must be one of ${MORPHS.join(', ')}`)
+  const old = things.get(id), next = old ? { ...old } : { id, x: 0, y: 0, z: 0, w: 400, h: 400, rx: 0, ry: 0, rz: 0, alpha: 1, share: 1, params: [0, 0, 0, 0], spin: [0, 0, 0], drag: cmd.html ? 'move' : 'sculpt' }
+  for (const k of SPEC) if (k in cmd) next[k] = cmd[k]
+  next.w = clamp(next.w, 20, 4000); next.h = clamp(next.h, 20, 4000); next.share = clamp(next.share, .02, 20)
+  if (!old) {
+    const used = [...things.values()].map(o => o.slot)
+    next.slot = Array.from({ length: SLOTS - 2 }, (_, i) => i + 1).find(s => !used.includes(s))
+    if (!next.slot) throw Error('Too many objects (14), remove some first')
+  }
+  const drawn = cmd.path ? transform(cmd.path, next.w, next.h) : null, circles = drawn?.circles
+  if (source(next) !== (old ? source(old) : '')) {
+    const list = [...things.values()].filter(o => o.id !== id).concat(next)
+    try { compile(list) } catch (e) { throw Error(`${id}: glsl error, not applied. ${e.message}`) }
+  }
+  const o = old || next
+  if (old) Object.assign(old, next)
+  else {
+    const from = things.get('core')?.at || { x: W / 2, y: H * .42 }
+    o.at = { x: from.x, y: from.y, z: 0, w: 60, h: 60, o: 0, vx: 0, vy: 0, vz: 0, vw: 0, vh: 0, vo: 0 }
+    o.rot = [o.rx, o.ry, o.rz]; o.want = [...o.rot]; o.ease = [...o.params]; o.zoom = 1; o.push = [0, 0]
+    o.el = stage.appendChild(document.createElement('section'))
+    things.set(id, o)
+    handle(o)
+  }
+  if ('x' in cmd || 'y' in cmd || 'dock' in cmd) { o.moved = null; if (!('dock' in cmd)) o.dock = '' }
+  if (circles) {
+    coefTo.set(circles, o.slot * WAVES * 4)
+    // A first drawing grows out of its largest circles; later ones blend from the last
+    if (!old?.drawn) coef.fill(0, o.slot * WAVES * 4, (o.slot + 1) * WAVES * 4)
+    o.drawn = true; o.inside = drawn.inside
+  }
+  if (cmd.morph || 'glsl' in cmd || 'text' in cmd || !old) { o.mix = calm ? 0 : 1; o.style = Math.max(0, MORPHS.indexOf(cmd.morph)); o.time = clamp(+cmd.time || 2.4, .3, 20) }
+  if (old) ['rx', 'ry', 'rz'].forEach((k, i) => { if (k in cmd) o.want[i] = cmd[k] + (cmd[k] === o.rot[i] ? 0 : Math.round((o.rot[i] - cmd[k]) / TAU) * TAU) })
+  if ('html' in cmd) layer(o, cmd.html)
+  else if ('memo' in cmd) o.frame?.contentWindow.postMessage({ memo: o.memo }, '*')
+  o.el.className = 'thing ' + (o.drag === 'none' || o.full ? 'none' : '')
+  o.el.setAttribute('aria-label', o.label || id)
+  const changed = !old || 'share' in cmd || 'glsl' in cmd || 'path' in cmd || 'text' in cmd ? deal() : new Set()
+  if ('text' in cmd || 'color' in cmd || 'path' in cmd) changed.add(o.slot)
+  if (changed.size) { things.forEach(x => changed.has(x.slot) && fill(x)); fillInk(); sync() }
+  if ('glsl' in cmd || 'text' in cmd) { shift = Math.max(shift, .7); beat = Math.max(beat, .6) }
+  if (cmd.morph) sweep(o.time)
+}
+function remove(o, throwBy) {
+  things.delete(o.id)
+  if (o.el.contains(document.activeElement)) ask.focus()
+  o.el.inert = true
+  o.thrown = throwBy
+  leaving.add(o)
+  setTimeout(() => { o.el.remove(); leaving.delete(o) }, 700)
+  if (o.words?.length) scatter(spots(o.words))
+  if (source(o) || o.text) booms.push([o.at.x, o.at.y, Math.max(o.at.w, o.at.h), 800])
+  redeal()
+}
+
+/* ---------- text made of light ---------- */
+// Every visible word under root with its place and font. Also runs inside html layers.
+function glyphs(root) {
+  const out = [], walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  for (let n; (n = walk.nextNode()) && out.length < 160;) {
+    const p = n.parentElement
+    if (!p || /^(SCRIPT|STYLE|TEXTAREA|TITLE)$/.test(p.tagName)) continue
+    const s = getComputedStyle(p)
+    if (s.visibility === 'hidden') continue
+    for (const m of n.data.matchAll(/\S+/g)) {
+      const r = document.createRange()
+      r.setStart(n, m.index); r.setEnd(n, m.index + m[0].length)
+      const b = r.getBoundingClientRect()
+      if (b.width && b.height) out.push({ t: m[0], x: b.left + b.width / 2, y: b.top + b.height / 2, s: parseFloat(s.fontSize), b: s.fontWeight, f: s.fontFamily, c: s.color, l: s.letterSpacing })
+    }
+  }
+  return out
+}
+// Old letters run into the new ones like liquid
+function melt(el, old, time = 620, goo = true) {
+  const box = el.getBoundingClientRect(), s = getComputedStyle(el), root = document.documentElement
+  if (!box.width) return []
+  const ghost = document.createElement('div')
+  ghost.setAttribute('aria-hidden', 'true')
+  ghost.textContent = old
+  ghost.dataset.ghost = ''
+  ghost.style.cssText = `position:fixed;margin:0;pointer-events:none;box-sizing:border-box;left:${box.left}px;top:${box.top}px;width:${box.width}px;font:${s.font};color:${s.color};text-align:${s.textAlign};padding:${s.padding};letter-spacing:${s.letterSpacing};direction:${s.direction};white-space:${s.whiteSpace}`
+  root.append(ghost)
+  const was = glyphs(ghost), size = parseFloat(s.fontSize), soft = `blur(${Math.min(3.2, .8 + size * .035)}px)`, far = `blur(${Math.min(12, 3 + size * .1)}px)`
+  ghost.animate([{ filter: 'blur(0)', opacity: 1 }, { filter: soft, opacity: .95, offset: .5 }, { filter: far, opacity: 0 }], time).onfinish = () => ghost.remove()
+  el.animate([{ filter: far, opacity: 0 }, { filter: soft, opacity: .95, offset: .5 }, { filter: 'blur(0)', opacity: 1 }], time)
+  if (goo && old.length < 80) { root.style.filter = 'url(#goo)'; clearTimeout(root.goo); root.goo = setTimeout(() => root.style.filter = '', time - 60) }
+  return was
+}
+const FORM = 850, INK = SLOTS - 1
+let inked = null, inkTimer
+function spots(list) {
+  const pad = 4, x0 = Math.max(0, Math.min(...list.map(g => g.x - g.s * g.t.length)) - pad), y0 = Math.max(0, Math.min(...list.map(g => g.y - g.s)) - pad)
+  const w = Math.ceil(Math.min(W, Math.max(...list.map(g => g.x + g.s * g.t.length)) + pad) - x0), h = Math.ceil(Math.min(H, Math.max(...list.map(g => g.y + g.s)) + pad) - y0), pts = []
+  if (!(w > 0 && h > 0)) return pts
+  pen.canvas.width = w; pen.canvas.height = h
+  pen.textAlign = 'center'; pen.textBaseline = 'middle'
+  for (const g of list) { pen.font = `${g.b} ${g.s}px ${g.f}`; pen.fillStyle = g.c; pen.letterSpacing = /px$/.test(g.l) ? g.l : '0px'; pen.fillText(g.t, g.x - x0, g.y - y0) }
+  pen.letterSpacing = '0px'
+  const px = pen.getImageData(0, 0, w, h).data
+  for (let i = 0; i < w * h; i++) if (px[i * 4 + 3] > 90) pts.push([x0 + i % w, y0 + Math.floor(i / w), px[i * 4], px[i * 4 + 1], px[i * 4 + 2]])
+  return pts
+}
+const redeal = () => { const changed = deal(); things.forEach(x => changed.has(x.slot) && fill(x)); fillInk(); sync() }
+function fillInk() {
+  if (inked) for (const i of lists[INK]) {
+    const c = inked[Math.floor(Math.random() * inked.length)]
+    slotData[i] = INK
+    qData.set([c[0] + rnd(.5) - W / 2, H / 2 - c[1] - rnd(.5), 0, 1], i * 4)
+    colData.set([c[2], c[3], c[4]], i * 4)
+  }
+}
+// Particles gather into these words, hold while the real letters set, then drift home
+function spell(list) {
+  if (calm || !list.length) return
+  const pts = spots(list)
+  if (!pts.length) return
+  inked = inked ? inked.concat(pts) : pts
+  clearTimeout(inkTimer)
+  inkTimer = setTimeout(release, FORM + 600)
+  redeal()
+}
+// Put the word particles on these points at once, so what was there turns into them
+function land(pts) {
+  fire = stamp = stamp % 1000 + 1
+  for (const i of lists[INK]) { const c = pts[Math.floor(Math.random() * pts.length)]; teleData.set([c[0], c[1], .25, stamp], i * 4) }
+  upload(bTele, teleData)
+}
+let homeStamp = 0, home = 0
+function release() {
+  const going = lists[INK].map(i => [i, colData[i * 4] / 255, colData[i * 4 + 1] / 255, colData[i * 4 + 2] / 255])
+  inked = null; redeal()
+  homeStamp = homeStamp % 1000 + 1; home = 1
+  for (const [i, ...c] of going) teleData.set([...c, -homeStamp], i * 4)
+  upload(bTele, teleData)
+}
+// The way back: letters turn into particles where they stand, then stream home into the scene
+function unspell(el) {
+  const pts = spots(glyphs(el)), ghost = el.cloneNode(true)
+  if (!pts.length) return pts
+  ghost.removeAttribute('id'); ghost.removeAttribute('role'); ghost.setAttribute('aria-hidden', 'true')
+  ghost.style.cssText = el.style.cssText + ';position:fixed;left:0;top:0;margin:0;pointer-events:none;z-index:9998;white-space:pre-line;text-wrap:balance;line-height:1.25'
+  el.after(ghost)
+  ghost.animate([{ opacity: 1, filter: 'blur(0)' }, { opacity: 0, filter: 'blur(9px)' }], { duration: 320, easing: 'ease-out', fill: 'forwards' }).onfinish = () => ghost.remove()
+  clearTimeout(inkTimer)
+  inked = pts; redeal(); land(pts)
+  inkTimer = setTimeout(release, 420)
+  return pts
+}
+function scatter(pts) {
+  if (!pts.length || calm) return
+  fire = stamp = stamp % 1000 + 1
+  const from = lists.reduce((a, b) => b.length > a.length ? b : a)
+  for (const i of from.slice(0, 6000)) { const c = pts[Math.floor(Math.random() * pts.length)]; teleData.set([c[0], c[1], 0, stamp], i * 4) }
+  upload(bTele, teleData)
+}
+const place = o => {
+  let s = Math.min(1, (W - 16) / o.w, (H - 100) / o.h) * o.zoom
+  if (o.dock && !o.moved) {
+    const [v, h] = [/top|bottom/.exec(o.dock)?.[0], /left|right/.exec(o.dock)?.[0]], size = b => Math.min(1, W * (h ? .36 : .6) / b.w, H * .3 / b.h) * b.zoom
+    s = size(o)
+    // Things in the same place stack instead of covering each other
+    let before = 0
+    for (const b of things.values()) { if (b === o) break; if (b.dock === o.dock && !b.moved) before += b.h * size(b) + 8 }
+    const half = [o.w * s / 2 + 18, o.h * s / 2 + 18]
+    return { s, x: h === 'left' ? half[0] : h === 'right' ? W - half[0] : W / 2, y: v === 'top' ? half[1] + before : v === 'bottom' ? H - half[1] - before - (h ? 0 : 130) : H / 2 + before }
+  }
+  return { s, x: o.moved?.x ?? (1 + o.x) * W / 2, y: o.moved?.y ?? (1 - o.y) * H / 2 }
+}
+// Word positions from inside a layer, in page coordinates
+const outward = (o, list) => {
+  const at = place(o)
+  return (Array.isArray(list) ? list : []).slice(0, 160).map(g => ({
+    t: String(g.t).slice(0, 80), s: clamp(+g.s || 16, 4, 400) * at.s, b: String(g.b), f: String(g.f), c: String(g.c), l: String(g.l),
+    x: at.x + ((+g.x || 0) + 14 - o.w / 2) * at.s, y: at.y + ((+g.y || 0) + 14 - o.h / 2) * at.s,
+  }))
+}
+const GOO = '<svg width="0" height="0" style="position:absolute" aria-hidden="true"><filter id="goo"><feColorMatrix values="1 0 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 9 -1.3"/></filter></svg>'
+document.body.insertAdjacentHTML('beforeend', GOO)
+// Runs inside each layer: words arrive as particles, and every later text change melts
+function living(FORM) {
+  const tell = m => parent.postMessage(m, '*'), root = document.documentElement, seen = new WeakMap(), when = new WeakMap(), calm = matchMedia('(prefers-reduced-motion: reduce)').matches
+  const leaf = el => el && el.nodeType === 1 && !el.childElementCount && !/^(SCRIPT|STYLE|INPUT|TEXTAREA|SELECT|OPTION)$/.test(el.tagName) && !('ghost' in el.dataset)
+  const learn = el => { for (const x of [el, ...el.querySelectorAll('*')]) if (leaf(x)) seen.set(x, x.textContent) }
+  const arrive = el => { if (!calm) el.animate([{ opacity: 0, filter: 'blur(7px)' }, { opacity: 1, filter: 'blur(0)' }], { duration: 520, delay: FORM, fill: 'backwards' }) }
+  if (!calm) root.animate([{ opacity: 0 }, { opacity: 0 }], 150)
+  addEventListener('message', e => { if (e.source === parent && e.data && 'memo' in e.data) { murth.memo = e.data.memo; murth.onmemo?.(e.data.memo) } })
+  // Anywhere that isn't a control drags the whole object
+  let from
+  addEventListener('pointerdown', e => {
+    if (e.button || e.target.closest('button,input,textarea,select,a,label,canvas,[contenteditable],[onclick]') || getComputedStyle(e.target).cursor === 'pointer') return
+    from = { x: e.screenX, y: e.screenY, cx: e.clientX, cy: e.clientY }
+    e.target.setPointerCapture?.(e.pointerId)
+  })
+  addEventListener('pointermove', e => {
+    if (!from) return
+    const x = e.screenX - from.x, y = e.screenY - from.y
+    if (!from.on && Math.hypot(x, y) < 5) return
+    if (!from.on) { from.on = true; getSelection()?.removeAllRanges(); tell({ pull: { on: 'down', x: from.cx, y: from.cy } }) }
+    tell({ pull: { on: 'move', x, y } })
+  })
+  for (const n of ['pointerup', 'pointercancel']) addEventListener(n, () => { if (from?.on) tell({ pull: { on: 'up' } }); from = null })
+  addEventListener('DOMContentLoaded', () => {
+    learn(document.body); arrive(document.body)
+    requestAnimationFrame(() => tell({ spell: glyphs(document.body) }))
+    // Text that doesn't fit asks for a taller layer
+    const fits = () => { const more = Math.max(document.body.scrollHeight, document.documentElement.scrollHeight) - innerHeight; if (more > 2) tell({ grow: more }) }
+    document.fonts.ready.then(fits); setTimeout(fits, 300)
+    new MutationObserver(list => {
+      const fresh = []
+      for (const el of new Set(list.map(m => m.type === 'characterData' ? m.target.parentElement : m.target))) if (leaf(el)) {
+        const old = seen.get(el), text = el.textContent
+        seen.set(el, text)
+        const gap = performance.now() - (when.get(el) || -9999)
+        if (old === undefined || old === text || calm || gap < 450) continue
+        when.set(el, performance.now())
+        if (old.trim()) { const was = melt(el, old, gap < 1600 ? 300 : 620); if (was.length) tell({ scatter: was }) } else fresh.push(el)
+      }
+      for (const m of list) for (const n of m.addedNodes) if (n.nodeType === 1 && n.isConnected && !('ghost' in n.dataset) && !/^(SCRIPT|STYLE)$/.test(n.tagName)) { learn(n); if (n.textContent.trim()) fresh.push(n) }
+      if (fresh.length) { fresh.slice(0, 30).forEach(arrive); tell({ spell: fresh.slice(0, 30).flatMap(glyphs) }) }
+      tell({ words: glyphs(document.body) }); fits()
+    }).observe(document.body, { childList: true, characterData: true, subtree: true })
+  })
+}
+
+/* ---------- Murth's own words: it picks the place, the lettering and the pace ---------- */
+const LETTER = { size: [12, 260], weight: [100, 900], space: [-.05, 1], width: [80, 1600], x: [-1, 1], y: [-1, 1], pace: [0, 20], hold: [0, 600] }
+const ARABIC = /[\u0600-\u06ff]/
+let spoken = null, spokenTimer, paces = [], lastSpot
+// The real words of a layer, not its empty frame
+const lines = o => { const p = place(o); return o.words.map(g => { const a = g.s * g.t.length * .3, x = g.x + p.x - o.seen.x, y = g.y + p.y - o.seen.y; return [x - a, y - g.s * .7, x + a, y + g.s * .7] }) }
+// What is where: [left, top, right, bottom, how bad it is to cover]
+function taken() {
+  const bar = $('#bar').getBoundingClientRect()
+  return [...things.values()].filter(o => !o.full).flatMap(o => {
+    const p = place(o), whole = [p.x - o.w * p.s / 2, p.y - o.h * p.s / 2, p.x + o.w * p.s / 2, p.y + o.h * p.s / 2]
+    if (o.html && o.words?.length) return lines(o).map(q => [...q, 6])
+    return [[...whole, o.html || o.text ? 6 : .12]]
+  }).concat([[bar.left, bar.top - 8, bar.right, H, 9]])
+}
+// The biggest empty rectangles, so the agent can compose without seeing the screen
+function empty() {
+  const C = 16, R = 10, full = taken(), out = [], hit = (l, t, r, b) => full.some(q => q[0] < r && q[2] > l && q[1] < b && q[3] > t)
+  for (let n = 0; n < 3; n++) {
+    let best = null
+    const used = Array.from({ length: R }, (_, j) => Array.from({ length: C }, (_, i) => hit(i * W / C, j * H / R, (i + 1) * W / C, (j + 1) * H / R)))
+    for (let t = 0; t < R; t++) for (let l = 0; l < C; l++) for (let r = l, end = R; r < C; r++) {
+      let b = t; while (b < end && !used[b][r]) b++
+      end = b
+      const area = (r - l + 1) * W / C * (b - t) * H / R
+      if (b > t && area > (best?.area || W * H * .03)) best = { area, box: [l * W / C, t * H / R, (r + 1) * W / C, b * H / R] }
+    }
+    if (!best) break
+    const [l, t, r, b] = best.box
+    full.push([...best.box, 1]); out.push({ x: +((l + r) / W - 1).toFixed(2), y: +(1 - (t + b) / H).toFixed(2), w: Math.round(r - l), h: Math.round(b - t) })
+  }
+  // Where it spoke last goes to the end of the list
+  const near = a => lastSpot && Math.abs((1 + a.x) * W / 2 - lastSpot[0]) < a.w / 2 && Math.abs((1 - a.y) * H / 2 - lastSpot[1]) < a.h / 2
+  return out.map(a => near(a) ? { ...a, usedLast: true } : a).sort((a, b) => !!a.usedLast - !!b.usedLast)
+}
+// The free spot closest to where it wants to be. Text never covers text.
+function settle(w, h, x, y) {
+  const boxes = taken()
+  const m = 22, spots = [[x, y]]
+  for (let i = 0; i <= 12; i++) for (let j = 0; j <= 12; j++) spots.push([m + w / 2 + (W - 2 * m - w) * i / 12, m + h / 2 + (H - 2 * m - h) * j / 12])
+  const cost = ([cx, cy]) => boxes.reduce((sum, [l, t, r, b, k]) => { const over = Math.max(0, Math.min(r, cx + w / 2 + 14) - Math.max(l, cx - w / 2 - 14)) * Math.max(0, Math.min(b, cy + h / 2 + 10) - Math.max(t, cy - h / 2 - 10)) / (w * h); return sum + k * over + (over && k > 1 ? 2 : 0) }, Math.hypot(cx - x, cy - y) / Math.hypot(W, H) * 1.5)
+  return spots.map(([a, b]) => [clamp(a, m + w / 2, Math.max(m + w / 2, W - m - w / 2)), clamp(b, m + h / 2, Math.max(m + h / 2, H - m - h / 2))]).map(s => [cost(s), s]).sort((a, b) => a[0] - b[0])[0]
+}
+function speak(c) {
+  const el = $('#words')
+  for (const k in LETTER) if (c[k] != null && !Number.isFinite(c[k])) throw Error(`say: ${k} must be a number`)
+  if (c.near && !things.has(c.near)) throw Error(`say: no object "${c.near}"`)
+  if (c.color) rgb(c.color)
+  // Without text it restyles or moves the words already there
+  const again = c.text == null
+  if (again && !spoken) throw Error('say: nothing is being said, so text is needed')
+  clearTimeout(spokenTimer); paces.forEach(clearTimeout); paces = []
+  const old = el.textContent && !calm ? unspell(el) : []
+  const text = String(c.text ?? spoken.text).trim()
+  if (!text) { el.textContent = ''; spoken = null; return }
+  const s = { size: 30, weight: 300, ...(again ? spoken : {}), ...Object.fromEntries(Object.entries(c).filter(([k, v]) => v != null && !['op', 'after'].includes(k))), text }
+  if (c.near) { delete s.x; delete s.y } else if (c.x != null || c.y != null) delete s.near
+  for (const k in LETTER) if (s[k] != null) s[k] = clamp(s[k], ...LETTER[k])
+  let ink = rgb(s.color || '#eaf4f2')
+  const light = .3 * ink[0] + .59 * ink[1] + .11 * ink[2]
+  if (light < .4) ink = ink.map(v => v + (1 - v) * (.4 - light) / (1 - light))
+  spoken = s
+  el.replaceChildren(...text.split(/(\s+)/).map(w => { if (!w.trim()) return w; const b = document.createElement('span'); b.textContent = w; return b }))
+  Object.assign(el.style, {
+    fontFamily: `${s.font ? `${JSON.stringify(String(s.font))}, ` : ''}"Avenir Next", "Geeza Pro", system-ui, sans-serif`, fontWeight: s.weight, fontStyle: s.italic ? 'italic' : 'normal',
+    color: `rgb(${ink.map(v => Math.round(v * 255))})`, letterSpacing: s.space && !ARABIC.test(text) ? s.space + 'em' : 'normal', textTransform: s.caps ? 'uppercase' : 'none', textAlign: ['left', 'right', 'center'].includes(s.align) ? s.align : 'center',
+    width: 'max-content', maxWidth: Math.min(W - 44, s.width || Math.max(320, W * .6)) + 'px',
+  })
+  let size = s.size
+  for (el.style.fontSize = size + 'px'; size > 12 && (el.offsetHeight > H * .55 || el.scrollWidth > W - 40);) el.style.fontSize = (size *= .92) + 'px'
+  const by = s.near && things.get(s.near), p = by && place(by)
+  let w, h, at
+  // Too big for any clear spot: smaller, until it covers no other text
+  for (;; el.style.fontSize = (size *= .9) + 'px') {
+    w = el.offsetWidth; h = el.offsetHeight
+    let x = (1 + (s.x ?? 0)) * W / 2, y = (1 - (s.y ?? .55)) * H / 2
+    if (p) {
+      // Beside it, on whichever side has more room
+      const right = p.x < W / 2, bw = by.w * p.s / 2, side = (right ? W - p.x : p.x) - bw > w + 50
+      x = side ? p.x + (right ? 1 : -1) * (bw + w / 2 + 24) : p.x; y = side ? p.y : p.y + (p.y > H / 2 ? -1 : 1) * (by.h * p.s / 2 + h / 2 + 16)
+    }
+    const [cost, spot] = settle(w, h, x, y)
+    at = spot
+    if (cost < 1.8 || size < 24) break
+  }
+  el.style.transform = `translate(${Math.round(at[0] - w / 2)}px,${Math.round(at[1] - h / 2)}px)`
+  lastSpot = at
+  s.box = [at[0] - w / 2, at[1] - h / 2, at[0] + w / 2, at[1] + h / 2].map(Math.round)
+  // The words condense out of particles, all at once or a few at a time
+  const list = [...el.querySelectorAll('span')], parts = s.pace ? Math.min(12, list.length) : 1
+  if (!calm) for (let i = 0; i < parts; i++) {
+    const group = list.slice(Math.floor(i * list.length / parts), Math.floor((i + 1) * list.length / parts)), wait = i * (s.pace || 0) * 1000 / parts
+    group.forEach(b => b.animate([{ opacity: 0, filter: 'blur(8px)' }, { opacity: 1, filter: 'blur(0)' }], { duration: 520, delay: wait + FORM, fill: 'backwards' }))
+    const form = () => {
+      // The first new words are made of the old ones
+      if (!i && old.length) inked = null
+      spell(group.flatMap(glyphs))
+      if (!i && old.length) land(old)
+    }
+    if (wait) paces.push(setTimeout(form, wait)); else form()
+  }
+  const stay = s.hold ?? Math.max(6, 3 + text.length * .07) + (s.pace || 0)
+  if (stay) spokenTimer = setTimeout(hushWords, stay * 1000)
+}
+function hushWords() { if (spoken) speak({ text: '' }) }
+
+/* ---------- html layers ---------- */
+const BRIDGE = `<!DOCTYPE html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';img-src data:;media-src data:;form-action 'none'">
+<style>:root{color-scheme:dark}*{box-sizing:border-box}html,body{height:100%;margin:0;background:transparent;cursor:grab;-webkit-user-select:none;user-select:none;color:#eaf6f1;font:300 16px/1.45 "Avenir Next","Segoe UI",system-ui,sans-serif;overflow:auto;scrollbar-width:none}
+button,input,textarea,select{font:inherit;color:inherit;background:none;border:0;outline:0}button{cursor:pointer}button:focus-visible{outline:1px solid #ffb765;outline-offset:3px;border-radius:6px}</style>
+<script>window.murth=window.wisp={do:c=>parent.postMessage({do:c},'*'),ask:t=>parent.postMessage({ask:String(t)},'*'),save:m=>{murth.memo=m;parent.postMessage({memo:m},'*')},memo:null};${glyphs};${melt};(${living})(${FORM})<\/script>${GOO}`
+function layer(o, html) {
+  const old = o.frame
+  if (o.words?.length) scatter(spots(o.words))
+  o.words = null
+  if (old) { old.classList.add('away'); setTimeout(() => old.remove(), 380) }
+  o.frame = null
+  if (!html) return
+  const f = o.frame = document.createElement('iframe')
+  f.setAttribute('sandbox', 'allow-scripts')
+  f.title = o.label || o.id
+  f.srcdoc = BRIDGE + `<script>murth.memo=${JSON.stringify(o.memo ?? null).replace(/</g, '\\u003c')}<\/script>` + html
+  o.el.append(f)
+}
+let lastAsk = 0
+addEventListener('message', e => {
+  const o = [...things.values()].find(o => o.frame && o.frame.contentWindow === e.source)
+  if (!o || !e.data) return
+  if ('memo' in e.data && JSON.stringify(e.data.memo ?? null).length < 30000) { o.memo = e.data.memo; keep() }
+  if (e.data.pull) {
+    const p = e.data.pull, at = place(o)
+    if (p.on === 'down') { o.from = [at.x + (p.x + 14 - o.w / 2) * at.s, at.y + (p.y + 14 - o.h / 2) * at.s]; o.down(...o.from) }
+    else if (o.from) { if (p.on === 'move') { hand.x = o.from[0] + p.x; hand.y = o.from[1] + p.y; o.drags(hand.x, hand.y) } else { o.from = null; o.up() } }
+  }
+  if (e.data.spell) { o.seen = place(o); o.words = outward(o, e.data.spell); spell(o.words) }
+  // Only small layers grow, and only a few times, so a page that fills its height can't run away
+  if (e.data.grow > 0 && o.h < 360 && (o.grew = (o.grew || 0) + 1) < 5) { o.h = Math.min(360, o.h + e.data.grow); keep() }
+  if (e.data.words) { o.seen = place(o); o.words = outward(o, e.data.words) }
+  if (e.data.scatter && Date.now() - (o.dusted || 0) > 600) { o.dusted = Date.now(); scatter(spots(outward(o, e.data.scatter))) }
+  if (e.data.do && typeof e.data.do === 'object') { try { perform({ id: o.id, ...e.data.do }) } catch (err) { console.warn(err.message) } }
+  if (e.data.ask && document.activeElement === o.frame && Date.now() - lastAsk > 1500) { lastAsk = Date.now(); request(String(e.data.ask)) }
+})
+
+/* ---------- music ---------- */
+const RANGE = { bpm: [40, 180], volume: [0, 1], pad: [0, 1], bass: [0, 1], arp: [0, 1], melody: [0, 1], kick: [0, 1], snare: [0, 1], hat: [0, 1], bright: [0, 1], space: [0, 1], warp: [0, 1], swing: [0, 1], drift: [0, 1] }
+const SCALES = { major: [0, 2, 4, 5, 7, 9, 11], minor: [0, 2, 3, 5, 7, 8, 10], dorian: [0, 2, 3, 5, 7, 9, 10], phrygian: [0, 1, 3, 5, 7, 8, 10], lydian: [0, 2, 4, 6, 7, 9, 11], pentatonic: [0, 3, 5, 7, 10], hijaz: [0, 1, 4, 5, 7, 8, 10], shur: [0, 1.5, 3, 5, 7, 8, 10] }
+const tune = { on: false, time: 4, root: 45, scale: SCALES.minor, chords: [0, 5, 3, 4], notes: null, next: {}, step: 0, at: 0 }
+tune.now = { bpm: 84, volume: 0, pad: 0, bass: 0, arp: 0, melody: 0, kick: 0, snare: 0, hat: 0, bright: .4, space: .5, warp: 0, swing: 0, drift: .3 }
+tune.to = { ...tune.now, volume: .7 }
+// A step plays once its layer's level passes the number here, so turning a layer up also makes it busier
+const STEPS = {
+  kick: [.02, 1, .9, .85, .35, 1, .75, 1, .12, 1, .6, .95, .35, 1, .85, .9],
+  snare: [1, 1, 1, .9, .02, 1, 1, .75, 1, .8, .9, 1, .02, 1, .95, .65],
+  hat: [.3, .6, .05, .7, .3, .6, .05, .7, .3, .6, .05, .7, .3, .6, .05, .5],
+  bass: [.02, 1, .9, .7, .8, 1, .3, .9, .2, 1, .5, .8, .75, 1, .55, .85],
+  arp: [.02, .5, .1, .6, .05, .5, .15, .6, .02, .5, .1, .6, .05, .5, .15, .6],
+  melody: [.05, 1, .8, .5, .3, .9, .1, .7, .4, 1, .2, .6, .3, .9, .5, .8],
+}
+const line = { arp: [0, 1, 2, 3, 4, 3, 2, 1, 0, 2, 4, 2, 5, 4, 2, 1], melody: [4, 4, 5, 6, 7, 6, 4, 2, 4, 5, 2, 1, 0, 1, 2, 4] }
+let mix
+function studio() {
+  const a = audio, gain = v => { const g = a.createGain(); g.gain.value = v; return g }
+  mix = { bus: gain(.8), wet: gain(.5), sweep: a.createBiquadFilter(), out: gain(0), duck: gain(1), eyes: a.createAnalyser() }
+  const glue = a.createDynamicsCompressor(), soft = a.createWaveShaper(), trim = gain(1.6), room = a.createConvolver(), echo = a.createDelay(2), back = gain(.28)
+  const tail = a.createBuffer(2, a.sampleRate * 3.5, a.sampleRate)
+  for (let c = 0; c < 2; c++) { const d = tail.getChannelData(c); for (let i = 0; i < d.length; i++) d[i] = rnd() * (1 - i / d.length) ** 2.6 }
+  room.buffer = tail
+  glue.threshold.value = -14; glue.ratio.value = 4; glue.knee.value = 12
+  soft.curve = Float32Array.from({ length: 2049 }, (_, i) => Math.tanh((i / 1024 - 1) * 1.6) * .92)
+  mix.echo = echo; echo.delayTime.value = .5
+  mix.sweep.frequency.value = 18000; mix.eyes.fftSize = 1024; mix.eyes.smoothingTimeConstant = .55
+  mix.noise = a.createBuffer(1, a.sampleRate, a.sampleRate)
+  const n = mix.noise.getChannelData(0); for (let i = 0; i < n.length; i++) n[i] = rnd()
+  mix.wet.connect(room).connect(mix.sweep); mix.wet.connect(echo).connect(back).connect(echo); mix.tap = gain(1); echo.connect(mix.tap).connect(room)
+  mix.bus.connect(mix.sweep).connect(mix.out).connect(mix.duck).connect(glue).connect(trim).connect(soft).connect(mix.eyes).connect(a.destination)
+  mix.bins = new Uint8Array(mix.eyes.frequencyBinCount)
+}
+/* Harmony: every layer takes its notes from the chord of the moment. Notes are semitones above the root. */
+const mod = (a, n) => ((a % n) + n) % n
+const pitch = s => 440 * 2 ** ((tune.root + s - 69) / 12)
+const semi = degree => { const s = tune.scale, n = s.length, d = Math.round(degree); return s[mod(d, n)] + 12 * Math.floor(d / n) }
+function triad(degree) {
+  const above = d => tune.scale.concat(tune.scale).map((_, i) => semi(d + i) - semi(d))
+  // A chord without a clean fifth sounds sour: use its neighbour that shares two notes
+  const d = [degree, degree - 2, degree + 2, 0].find(d => above(d).includes(7)) ?? degree, up = above(d), root = semi(d)
+  const third = up.find(x => x >= 3 && x <= 4) ?? up.find(x => x === 5)
+  return [root, ...(third ? [root + third] : []), ...(up.includes(7) ? [root + 7] : [])]
+}
+const nearest = (x, tones) => tones.map(t => t + 12 * Math.round((x - t) / 12)).sort((a, b) => Math.abs(a - x) - Math.abs(b - x))[0]
+// Strong beats land on the chord; between them a scale note may pass unless it rubs
+const fit = (x, tones, strong) => strong || tones.some(t => { const d = mod(x - t, 12); return (d > .1 && d < 1.9) || (d > 10.1 && d < 11.9) }) ? nearest(x, tones) : x
+function voice1(t, f, { wave = 'sine', gain = .1, attack = .005, len = .3, cut = 2000, detune = 0, send = .4, fm = 0, hold = false }) {
+  const a = audio, o = a.createOscillator(), g = a.createGain(), lp = a.createBiquadFilter()
+  o.type = wave; o.frequency.value = f; o.detune.value = detune
+  lp.frequency.setValueAtTime(cut, t); lp.frequency.exponentialRampToValueAtTime(Math.max(60, cut * .4), t + len)
+  g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(gain, t + attack)
+  if (hold) { g.gain.setValueAtTime(gain, t + len * .65); g.gain.linearRampToValueAtTime(0, t + len) } else g.gain.exponentialRampToValueAtTime(.0004, t + len)
+  o.connect(lp).connect(g); g.connect(mix.bus)
+  const w = a.createGain(); w.gain.value = send; g.connect(w).connect(mix.wet)
+  if (fm > .02) { const m = a.createOscillator(), d = a.createGain(); m.frequency.value = f * 2; d.gain.setValueAtTime(f * fm * 4, t); d.gain.exponentialRampToValueAtTime(1, t + len); m.connect(d).connect(o.frequency); m.start(t); m.stop(t + len) }
+  o.start(t); o.stop(t + len + .05)
+  return o
+}
+function hiss(t, gain, len, freq, type = 'highpass') {
+  const a = audio, s = a.createBufferSource(), f = a.createBiquadFilter(), g = a.createGain()
+  s.buffer = mix.noise; f.type = type; f.frequency.value = freq
+  g.gain.setValueAtTime(gain, t); g.gain.exponentialRampToValueAtTime(.0004, t + len)
+  s.connect(f).connect(g).connect(mix.bus); s.start(t, Math.random() * .5, len + .05)
+}
+function playStep(t, i, len) {
+  const v = tune.now, s = i % 16, bar = Math.floor(i / 16)
+  if (s === 0) {
+    Object.assign(tune, tune.next); tune.next = {}
+    for (const k of ['arp', 'melody']) if (Math.random() < v.drift) { const n = Math.floor(Math.random() * 16); line[k][n] = clamp(line[k][mod(n - 1, 16)] + [-2, -1, 1, 2][Math.floor(Math.random() * 4)], 0, 7) }
+  }
+  const tones = tune.tones = triad(tune.chords[bar % tune.chords.length]), cut = 250 * 2 ** (v.bright * 5)
+  // One voice leads: the arpeggio steps back while a melody plays
+  const level = k => k === 'arp' ? v.arp * (1 - .6 * v.melody) : v[k], hit = k => level(k) > .01 && level(k) >= STEPS[k][s]
+  if (s === 0 && v.pad > .01) for (const n of tones) for (const side of [-1, 1])
+    voice1(t, pitch(7 + mod(n - 7, 12)), { wave: 'sawtooth', gain: .085 * v.pad, attack: len * 3, len: len * 17.5, hold: true, cut: cut * .7, detune: side * (4 + v.warp * 10), send: .3 + v.space * .6 })
+  if (hit('kick')) { const o = voice1(t, 50, { gain: .55 * v.kick ** .5, len: .32, cut: 900, send: 0 }); o.frequency.setValueAtTime(150, t); o.frequency.exponentialRampToValueAtTime(42, t + .11) }
+  if (hit('snare')) { hiss(t, .22 * v.snare ** .5, .16, 1800, 'bandpass'); voice1(t, 190, { wave: 'triangle', gain: .12 * v.snare, len: .11, send: v.space * .5 }) }
+  if (hit('hat')) hiss(t, .07 * v.hat ** .5 * (s % 4 === 2 ? 1 : .6), s % 4 === 2 ? .09 : .035, 7500)
+  if (hit('bass')) voice1(t, pitch(mod(tones[0], 12) - (tune.root + mod(tones[0], 12) > 50 ? 12 : 0)), { wave: v.warp > .5 ? 'sawtooth' : 'triangle', gain: .24 * v.bass ** .5, len: len * 2.6, cut: cut * .45, send: 0, fm: v.warp * .2 })
+  const note = tune.notes ? tune.notes[i % tune.notes.length] : hit('melody') ? line.melody[s] : null, sings = note != null && v.melody > .01
+  if (sings) voice1(t, pitch(24 + fit(tune.notes ? semi(note) : tones[0] + semi(note), tones, s % 4 === 0)), { gain: .15 * v.melody ** .5, attack: .02, len: len * 3.5, cut: cut * 1.4, send: .25 + v.space * .5, fm: v.warp * .3 })
+  else if (hit('arp')) { const k = line.arp[s] % 5; voice1(t, pitch(12 + tones[k % tones.length] + 12 * Math.floor(k / tones.length)), { wave: 'triangle', gain: .09 * v.arp ** .5, len: len * 2, cut, send: .2 + v.space * .5, fm: v.warp * .3 }) }
+}
+// Gliding a delay bends its echoes out of tune, so it jumps while silent
+let settled = 0
+function retime(want, t) {
+  const d = mix.echo.delayTime
+  if (t < settled || Math.abs(d.value / want - 1) < .03) return
+  settled = t + 2
+  mix.tap.gain.setTargetAtTime(0, t, .04); d.setValueAtTime(Math.min(want, 2), t + .3); mix.tap.gain.setTargetAtTime(1, t + .3 + want, .2)
+}
+let ticked = 0
+setInterval(() => {
+  if (!tune.on || !audio || audio.state !== 'running') return
+  if (!mix) studio()
+  const t = audio.currentTime, dt = Math.min(1.2, t - ticked)
+  ticked = t
+  for (const k in RANGE) tune.now[k] += (tune.to[k] - tune.now[k]) * (1 - Math.exp(-dt * 3 / tune.time))
+  mix.out.gain.setTargetAtTime(tune.now.volume, t, .05); mix.wet.gain.setTargetAtTime(tune.now.space * .9, t, .1)
+  // Step back while the person is speaking
+  mix.duck.gain.setTargetAtTime(voice.live && voice.heard ? .25 : 1, t, .15)
+  if (tune.to.volume === 0 && tune.now.volume < .004) { tune.on = false; return }
+  if (tune.at < t) tune.at = t + .06
+  while (tune.at < t + (document.hidden ? 1.4 : .16)) {
+    const len = 15 / tune.now.bpm
+    playStep(tune.at + (tune.step % 2 ? len * tune.now.swing * .5 : 0), tune.step++, len)
+    retime(len * 3, t)
+    tune.at += len
+  }
+}, 30)
+function music(c) {
+  for (const k in RANGE) if (k in c && !Number.isFinite(c[k])) throw Error(`music: ${k} must be a number`)
+  const list = (v, max) => Array.isArray(v) && v.length > 0 && v.length <= max
+  if ('scale' in c && !SCALES[c.scale] && !(list(c.scale, 24) && c.scale.every(Number.isFinite))) throw Error(`music: scale must be a list of semitones or one of ${Object.keys(SCALES).join(', ')}`)
+  if ('chords' in c && !(list(c.chords, 16) && c.chords.every(Number.isFinite))) throw Error('music: chords must be a list of scale degrees')
+  if (c.notes != null && !(list(c.notes, 64) && c.notes.every(n => n === null || Number.isFinite(n)))) throw Error('music: notes must be a list of scale degrees and nulls')
+  if ('root' in c && !(c.root >= 24 && c.root <= 72)) throw Error('music: root must be a MIDI note from 24 to 72')
+  for (const k in RANGE) if (k in c) tune.to[k] = clamp(c[k], ...RANGE[k])
+  tune.time = clamp(+c.time || 4, .1, 120)
+  if ('scale' in c) tune.next.scale = SCALES[c.scale] || c.scale
+  for (const k of ['chords', 'notes', 'root']) if (k in c) tune.next[k] = c[k]
+  if (c.stop) tune.to.volume = 0
+  else {
+    if (tune.to.volume === 0 && !('volume' in c)) tune.to.volume = .7
+    if (!tune.on) { Object.assign(tune, tune.next, { on: true, step: 0, at: 0 }); tune.next = {} }
+    if (!audio || audio.state !== 'running') say('Click anywhere to let the music start')
+  }
+}
+// A morph on screen dips the whole mix through a filter, so the music turns with it
+function sweep(time) {
+  if (!mix || !tune.on) return
+  const f = mix.sweep.frequency, t = audio.currentTime
+  f.cancelScheduledValues(t); f.setTargetAtTime(420, t, .12); f.setTargetAtTime(18000, t + time * .45, time * .28)
+}
+const ears = { kick: 0, level: 0, sparkle: 0 }
+function hear(dt) {
+  let low = 0, all = 0, high = 0
+  if (mix && tune.on) {
+    mix.eyes.getByteFrequencyData(mix.bins)
+    const avg = (a, b) => { let s = 0; for (let i = a; i < b; i++) s += mix.bins[i]; return s / (b - a) / 255 }
+    low = clamp((avg(1, 4) - .55) * 2.6, 0, 1); all = clamp(avg(1, 90) * 1.7, 0, 1); high = clamp(avg(120, 330) * 2.6, 0, 1)
+  }
+  for (const [k, v, fall] of [['kick', low, 7], ['level', all, 3], ['sparkle', high, 9]]) ears[k] = v > ears[k] ? ears[k] + (v - ears[k]) * .6 : ears[k] + (v - ears[k]) * Math.min(1, dt * fall)
+}
+
+/* ---------- controller ---------- */
+const OPS = {
+  set,
+  remove: c => { const o = things.get(c.id); if (!o) throw Error(`No object "${c.id}"`); remove(o) },
+  clear: () => [...things.values()].forEach(o => o.id !== 'field' && remove(o)),
+  say: speak,
+  burst: c => { booms.push([(1 + (c.x || 0)) * W / 2, (1 - (c.y || 0)) * H / 2, c.radius || Math.max(W, H) * .6, clamp(c.power || 900, 0, 4000)]); shift = 1.5 },
+  world: c => { for (const k of ['glow', 'trail', 'flow']) if (Number.isFinite(c[k])) worldTo[k] = clamp(c[k], 0, 3); if (c.tint) worldTo.tint = rgb(c.tint).map(v => Math.min(v, .22)) },
+  sound,
+  music,
+  state: c => {
+    const ago = t => Math.round((Date.now() - t) / 1000)
+    return {
+      words: spoken ? { text: spoken.text, font: spoken.font, box: spoken.box } : undefined, speakAt: empty().find(a => !a.usedLast), emptySpace: empty(), window: { w: W, h: H }, localTime: new Date().toString(), world: worldTo,
+      music: tune.on && tune.to.volume ? { ...tune.to, root: tune.root, scale: tune.scale, chords: tune.chords, notes: tune.notes, ...tune.next, audible: audio?.state === 'running' } : 'silent',
+      lastTouch: touched && ago(touched.time) < 180 ? { ...touched, time: undefined, secondsAgo: ago(touched.time) } : undefined,
+      personDid: (c.take ? events.splice(0) : events).map(e => `${e.text}, ${ago(e.time)}s ago`),
+      objects: [...things.values()].map(o => {
+        const p = place(o), keep = k => o[k] !== undefined && o[k] !== '' && (c.full || !['glsl', 'html', 'path'].includes(k))
+        return {
+          id: o.id, ...Object.fromEntries(SPEC.filter(keep).map(k => [k, o[k]])),
+          ...(!o.full && { x: +(p.x / W * 2 - 1).toFixed(2), y: +(1 - p.y / H * 2).toFixed(2), box: (o.html && o.words?.length ? lines(o).reduce((a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]) : [p.x - o.w * p.s / 2, p.y - o.h * p.s / 2, p.x + o.w * p.s / 2, p.y + o.h * p.s / 2]).map(Math.round) }),
+          madeOf: ['glsl', 'path', 'text', 'html'].filter(k => o[k]), showing: o.words?.map(w => w.t).join(' ').slice(0, 600) || undefined,
+        }
+      }),
+    }
+  },
+  heal: () => { heal = 6 },
+  look: c => { if (document.hidden) for (let i = 0; i < 150; i++) frame(last + 16.7); 
+    if (!c.small) return canvas.toDataURL('image/png')
+    const s = document.createElement('canvas'), k = Math.min(1, 900 / W)
+    s.width = W * k; s.height = H * k
+    s.getContext('2d').drawImage(canvas, 0, 0, s.width, s.height)
+    return s.toDataURL('image/jpeg', .8)
+  },
+}
+const later = new Set()
+function perform(cmd) {
+  if (!Object.hasOwn(OPS, cmd.op)) throw Error(`Unknown op "${cmd.op}"`)
+  if (cmd.after > 0) { const id = setTimeout(() => { later.delete(id); try { perform({ ...cmd, after: 0 }) } catch (e) { console.warn(e.message) } }, Math.min(600, cmd.after) * 1000); later.add(id); return }
+  const value = OPS[cmd.op](cmd)
+  if (['set', 'remove', 'clear', 'world'].includes(cmd.op)) keep()
+  return value
+}
+let keepTimer
+function keep() {
+  clearTimeout(keepTimer)
+  keepTimer = setTimeout(() => { try { localStorage.setItem('wisp.scene', JSON.stringify(OPS.state({ full: true }).objects)) } catch {} }, 500)
+}
+let audio
+// Browsers only allow sound that starts from a click or key press
+// Several open copies would play over each other: the one used last has the sound and the microphone
+const SILENT = new URLSearchParams(location.search).has('silent'), only = new BroadcastChannel('murth')
+only.onmessage = () => { audio?.suspend(); if (voice.on) hush() }
+const wake = () => { if (SILENT) return; audio ??= new AudioContext(); if (audio.state !== 'running') { audio.resume(); only.postMessage(1) } }
+for (const e of ['pointerup', 'keydown']) addEventListener(e, wake, true)
+function sound({ notes = [220], wave = 'sine', attack = .05, length = 1.5, gain = .05 }) {
+  if (!audio) return
+  const t = audio.currentTime, g = audio.createGain(), f = audio.createBiquadFilter()
+  length = clamp(length, .05, 30); attack = clamp(attack, .005, length * .9)
+  f.frequency.value = 1800
+  g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(clamp(gain, 0, .15), t + attack); g.gain.linearRampToValueAtTime(0, t + length)
+  f.connect(g).connect(audio.destination)
+  // Effects join the chord that is playing
+  if (tune.on && tune.tones) notes = notes.map(n => n < 60 ? n : pitch(nearest(12 * Math.log2(n / 440) + 69 - tune.root, tune.tones)))
+  for (const n of notes.slice(0, 8)) { const o = audio.createOscillator(); o.type = ['sine', 'triangle', 'square', 'sawtooth'].includes(wave) ? wave : 'sine'; o.frequency.value = clamp(n, 20, 8000); o.connect(f); o.start(t); o.stop(t + length) }
+}
+window.murth = window.wisp = { do: perform }
+
+/* ---------- agent link ---------- */
+let busy = false
+const post = (url, data) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) })
+async function request(text) {
+  beat = 1.6; say('')
+  try { await post('/ask', { text }); busy = true; thinking = Math.max(thinking, .6) } catch { say('No agent connected. Start it with: node server.js') }
+}
+if (location.protocol.startsWith('http')) {
+  const link = new EventSource('/events')
+  link.onmessage = e => {
+    const m = JSON.parse(e.data)
+    if ('busy' in m) { busy = m.busy; thinking = busy ? 1 : 0 }
+    if (m.review) thinking = .12
+    // The flock lands in the first form that arrives
+    if (m.cmd?.op === 'set' && thinking > .1) thinking = .1
+    // A new request replaces whatever the last one still had scheduled
+    if (m.busy) { later.forEach(clearTimeout); later.clear() }
+    if (m.say) say(m.say)
+    if (!m.cmd) return
+    let r
+    try { r = { ok: true, value: perform(m.cmd) } } catch (err) { r = { ok: false, error: err.message } }
+    post('/ack', { n: m.n, ...r }).catch(() => {})
+  }
+  link.onerror = () => { busy = false; thinking = 0 }
+}
+
+/* ---------- voice ---------- */
+const voice = { lang: 'en', hear: 'auto', on: false, live: false, wake: true, last: 0 }
+const remember = (k, v) => { try { localStorage.setItem(k, v) } catch {} }
+try { voice.hear = localStorage.getItem('wisp.hear') || 'auto'; if (voice.hear !== 'auto') voice.lang = voice.hear; voice.wake = localStorage.getItem('wisp.wake') !== 'off' } catch {}
+const showVoice = () => {
+  $('#mic').textContent = voice.live ? 'Listening' : 'Talk'
+  $('#mic').classList.toggle('on', voice.live); $('#mic').setAttribute('aria-pressed', voice.live)
+  $('#wake').textContent = !voice.wake ? 'Wake word off' : voice.on && !voice.live ? 'Waiting for “Murth”' : 'Wake word on'
+  $('#wake').setAttribute('aria-pressed', voice.wake)
+  $('#lang').textContent = { auto: 'Auto', en: 'English', fa: 'فارسی' }[voice.hear]
+  $('#lang').setAttribute('aria-label', `Spoken language: ${$('#lang').textContent}. Press to change`)
+}
+// Spoken requests start with its name. Everything else is dropped here and never leaves this page.
+const NAME_EN = /^\W*(?:(?:hey|hi|okay|ok|so|and|um|uh|oh)\W+)*(?:m[uiey]r+(?:th|t|ph|f|ff|ths|phy|s)|m[eo]rth|(?<=(?:hey|hi|okay|ok)\W+)meth|morph(?=\s*[,.!?]|\s*$))(?![a-z])[\s,.!?:-]*/i
+const NAME_FA = /^[\s،,.!؟]*(?:(?:هی|های|سلام|ای|خب|آهای)[\s،,.!]+)*(?:م[ُو]?ر[ثفسصت]|مورف|میرث)(?=[\s،,.!؟?]|$)[\s،,.!؟?]*/
+const called = text => { const m = text.match(NAME_EN) || text.match(NAME_FA); return m ? { rest: text.slice(m[0].length).trim() } : null }
+const REST = /^\W*(?:stop listening|go to sleep|sleep now|good ?bye|that'?s all)(?:\W+m[uiey]r\w+)?\W*$|^[\s،,.!؟]*(?:بخواب|گوش نده|دیگه گوش نده|خداحافظ)[\s،,.!؟]*$/i
+const QUIET = 30000
+// on: the microphone is open. live: listening to everything, else only for its name.
+function wakeUp() {
+  if (voice.live) return
+  voice.live = true; voice.last = Date.now()
+  beat = 1.6; think = Math.max(think, .25)
+  showVoice()
+}
+function rest() {
+  if (!voice.live) return
+  voice.live = false
+  if (!voice.wake) return hush()
+  showVoice()
+  say(voice.lang === 'fa' ? 'هر وقت خواستی بگو «مورث»' : 'Say “Murth” when you need me')
+}
+setInterval(() => {
+  if (!voice.live) return
+  if (busy || voice.heard) voice.last = Date.now()
+  else if (Date.now() - voice.last > QUIET) rest()
+}, 1000)
+function loadVoice() {
+  return voice.ready ??= (async () => {
+    say('Loading speech model')
+    const [wasm, model, vad, lid] = await Promise.all(['tinyasr.wasm', 'en-fa.tzf.gz', 'silero_vad.onnx.gz', 'tinylid.bin.gz'].map(async f => {
+      const r = await fetch('/voice/' + f)
+      if (!r.ok) throw Error(`Could not load ${f}`)
+      return r.arrayBuffer()
+    }))
+    voice.worker = new Worker('/voice/worker.js')
+    await new Promise((ok, no) => {
+      voice.worker.onmessage = ({ data }) => data.ready ? ok() : no(Error(data.error))
+      voice.worker.onerror = e => no(Error(e.message))
+      voice.worker.postMessage({ wasm, model, vad, lid }, [wasm, model, vad, lid])
+    })
+    voice.worker.onmessage = ({ data: m }) => {
+      if (m.error) { say(m.error); hush() }
+      if (m.lang) voice.lang = m.lang
+      if (m.final) {
+        const name = called(m.final) || called(m.also || ''), text = name ? name.rest : voice.live ? m.final : ''
+        ask.value = ''; voice.known = false
+        if (name) wakeUp()
+        if (voice.live) voice.last = Date.now()
+        if (REST.test(text)) rest()
+        else if (text) { inhale(text); request(text) }
+        else if (name) say(voice.lang === 'fa' ? 'جانم؟' : 'Yes?')
+      }
+      if (m.partial != null && voice.on) {
+        if (m.partial !== voice.heard) {
+          voice.heard = m.partial; voice.since = Date.now()
+          const name = called(m.partial)
+          if (name && !voice.known) { voice.known = true; wakeUp() }
+          ask.value = name ? name.rest : voice.live ? m.partial : ''
+        }
+        // End of a sentence, or a long enough pause
+        if (m.partial && !voice.cut && (m.ended || Date.now() - voice.since > 1200)) { voice.cut = true; voice.heard = ''; voice.worker.postMessage({ cut: true }) }
+        if (!m.partial) voice.cut = false
+      }
+    }
+  })().catch(e => { voice.ready = null; throw e })
+}
+async function listen() {
+  voice.on = true; only.postMessage(1); showVoice()
+  try {
+    // Ask for the microphone first, while the click still counts as permission to
+    voice.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: false } })
+    await loadVoice()
+    if (!voice.on) return hush()
+    voice.ctx = new AudioContext()
+    await voice.ctx.audioWorklet.addModule('/voice/mic.js')
+    const node = new AudioWorkletNode(voice.ctx, 'mic')
+    voice.heard = ''; voice.cut = false
+    voice.worker.postMessage({ start: voice.lang, auto: voice.hear === 'auto' })
+    node.port.onmessage = ({ data }) => {
+      let sum = 0
+      for (const v of data) sum += v * v
+      beat = Math.max(beat, Math.min(1, Math.sqrt(sum / data.length) * 9))
+      voice.worker.postMessage({ audio: data }, [data.buffer])
+    }
+    voice.ctx.createMediaStreamSource(voice.stream).connect(node)
+    await voice.ctx.resume()
+    remember('wisp.mic', 'used')
+    say(voice.live ? voice.lang === 'fa' ? 'بگو' : 'I’m listening' : voice.lang === 'fa' ? 'هر وقت خواستی بگو «مورث»' : 'Say “Murth” when you need me')
+  } catch (e) {
+    hush()
+    say(e.name === 'NotAllowedError' ? 'Microphone access was refused. Allow it for this page and try again.' : `Voice didn’t start: ${e.message}`)
+  }
+}
+function hush() {
+  voice.on = voice.live = voice.known = false; voice.heard = ''; showVoice()
+  voice.stream?.getTracks().forEach(t => t.stop()); voice.ctx?.close()
+  voice.stream = voice.ctx = null
+  voice.worker?.postMessage({ stop: true })
+}
+$('#mic').onclick = () => { if (voice.live) rest(); else { wakeUp(); if (!voice.on) listen() } }
+$('#wake').onclick = () => {
+  voice.wake = !voice.wake
+  remember('wisp.wake', voice.wake ? 'on' : 'off')
+  showVoice()
+  if (voice.wake && !voice.on) listen()
+  if (!voice.wake && voice.on && !voice.live) hush()
+}
+$('#lang').onclick = () => {
+  voice.hear = { auto: 'en', en: 'fa', fa: 'auto' }[voice.hear]
+  if (voice.hear !== 'auto') voice.lang = voice.hear
+  remember('wisp.hear', voice.hear)
+  showVoice()
+  if (voice.on) voice.worker?.postMessage({ start: voice.lang, auto: voice.hear === 'auto' })
+}
+$('#voice').hidden = !location.protocol.startsWith('http')
+showVoice()
+if (SILENT) { ask.disabled = true; ask.placeholder = 'Test copy, please use the other Murth'; $('#voice').hidden = true }
+// Once the microphone has been allowed, wait for the name from the start
+let used
+try { used = localStorage.getItem('wisp.mic') } catch {}
+if (used && voice.wake && !SILENT && !$('#voice').hidden) listen()
+
+/* ---------- hands ---------- */
+// hand: where the person is touching. grab: the clay brush it carries.
+const hand = { x: -9999, y: -9999, down: 0 }, grab = { x: 0, y: 0, r: 70, on: false }
+let touched = null
+// What the person did by hand since the last request
+const events = []
+function note(text) { if (events.at(-1)?.text === text) events.pop(); events.push({ text, time: Date.now() }); if (events.length > 12) events.shift() }
+const under = (x, y) => [...things.values()].filter(o => !o.full && (o.glsl || o.path || o.text) && Math.abs(x - o.at.x) < o.at.w / 2 && Math.abs(y - o.at.y) < o.at.h / 2)
+// Which objects have matter under the hand, most first
+const state = new Float32Array(N * 9)
+function matter(x, y) {
+  gl.bindBuffer(gl.COPY_READ_BUFFER, swap[cur].buf)
+  gl.getBufferSubData(gl.COPY_READ_BUFFER, 0, state)
+  gl.bindBuffer(gl.COPY_READ_BUFFER, null)
+  const hits = new Map()
+  for (let i = 0; i < N; i++) {
+    const f = DEPTH / (DEPTH - Math.min(state[i * 9 + 2], 900)), dx = W / 2 + (state[i * 9] - W / 2) * f - x, dy = H / 2 + (state[i * 9 + 1] - H / 2) * f - y
+    if (dx * dx + dy * dy < 1000) hits.set(slotData[i], (hits.get(slotData[i]) || 0) + 1)
+  }
+  return [...things.values()].filter(o => !o.full && hits.get(o.slot) > 24).sort((a, b) => hits.get(b.slot) - hits.get(a.slot))
+}
+const mouse = { x: -9999, y: -9999, px: -9999, py: -9999, speed: 0, tx: 0, ty: 0 }
+addEventListener('pointermove', e => { mouse.x = hand.x = e.clientX; mouse.y = hand.y = e.clientY })
+for (const e of ['pointerup', 'pointercancel', 'blur']) addEventListener(e, () => { hand.down = 0; grab.on = false })
+stage.addEventListener('contextmenu', e => e.preventDefault())
+stage.addEventListener('dblclick', () => { heal = 6 })
+const corner = (x, y) => (x < W * .24 || x > W * .76) && (y < H * .26 || y > H * .7) ? `${y < H / 2 ? 'top' : 'bottom'}-${x < W / 2 ? 'left' : 'right'}` : ''
+function handle(o) {
+  const el = o.el
+  let d
+  const carry = m => { d.clay = grab.on = false; d.carry = true; d.main = m; d.ox = m.at.x - d.x; d.oy = m.at.y - d.y }
+  o.down = (x, y, plain = true) => {
+    hand.x = grab.x = x; hand.y = grab.y = y; hand.down = 1
+    const held = matter(x, y), clay = o.drag === 'sculpt' && plain && held.some(b => b.drag === 'sculpt')
+    grab.on = clay; grab.r = clamp(o.at.w * .11, 34, 110)
+    if (held.length) touched = { x: +(x / W * 2 - 1).toFixed(2), y: +(1 - y / H * 2).toFixed(2), on: held.map(b => b.id), time: Date.now() }
+    // Turn the main form, not a small one that happens to lie on top
+    const main = o.drag === 'sculpt' ? under(x, y).sort((a, b) => b.share - a.share)[0] || o : o
+    d = { main, clay, x, y, x0: x, y0: y, t: performance.now(), vx: 0, vy: 0 }
+    stage.classList.add('dragging')
+    if (o.drag === 'move') carry(o)
+    // Press and hold picks the whole thing up
+    else if (held.length) d.hold = setTimeout(() => { if (d) { carry(held[0]); held[0].at.vw = held[0].at.w * 1.2; beat = 1 } }, 380)
+  }
+  o.drags = (x, y) => {
+    if (!d) return
+    const t = performance.now(), dt = Math.max(8, t - d.t) / 1000, dx = x - d.x, dy = y - d.y, m = d.main
+    d.vx = d.vx * .6 + dx / dt * .4; d.vy = d.vy * .6 + dy / dt * .4
+    Object.assign(d, { x, y, t })
+    if (Math.hypot(x - d.x0, y - d.y0) > 7) { clearTimeout(d.hold); d.far = true }
+    if (d.carry) { if (d.far) m.moved = { x: x + d.ox, y: y + d.oy } }
+    else if (!d.clay) { m.want[1] += dx * .007; m.want[0] += dy * .007; m.rot[1] += dx * .005; m.rot[0] += dy * .005 }
+  }
+  o.up = () => {
+    if (!d) return
+    const { vx, vy, t, clay, main: m, carry: carried, far, hold } = d, quick = performance.now() - t < 80
+    clearTimeout(hold); d = null; stage.classList.remove('dragging'); hand.down = 0; grab.on = false
+    if (!far) return
+    if (clay) return note(`sculpted ${touched?.on.join(', ')} by hand`)
+    if (!carried) { if (quick) m.push = [vy * .006, vx * .006]; return note(`rotated ${m.id}`) }
+    if (quick && Math.hypot(vx, vy) > 3200) { note(`threw ${m.id} away`); remove(m, [vx, vy]); return keep() }
+    // A flick towards a corner lands there
+    const go = quick ? .16 : 0, x = m.moved.x + vx * go, y = m.moved.y + vy * go
+    m.moved = null
+    m.dock = corner(quick ? x : hand.x, quick ? y : hand.y)
+    m.x = clamp(x / W * 2 - 1, -1, 1); m.y = clamp(1 - y / H * 2, -1, 1)
+    note(m.dock ? `put ${m.id} in the ${m.dock} corner` : `moved ${m.id}`)
+    keep()
+  }
+  el.addEventListener('pointerdown', e => { el.setPointerCapture(e.pointerId); o.down(e.clientX, e.clientY, e.button === 0 && !e.shiftKey) })
+  el.addEventListener('pointermove', e => o.drags(e.clientX, e.clientY))
+  el.addEventListener('pointerup', () => o.up()); el.addEventListener('pointercancel', () => o.up())
+  el.addEventListener('wheel', e => { e.preventDefault(); o.zoom = clamp(o.zoom * Math.exp(-e.deltaY * .002), .4, 3) }, { passive: false })
+}
+function inhale(text) {
+  const box = ask.getBoundingClientRect()
+  scatter(sample(text, '300', 21).pts.map(p => [box.left + box.width / 2 + p[0], box.top + box.height / 2 + p[1]]))
+}
+$('#bar').onsubmit = e => { e.preventDefault(); const v = ask.value.trim(); ask.value = ''; if (v) { inhale(v); request(v) } }
+ask.oninput = () => beat = Math.min(1, beat + .3)
+addEventListener('keydown', e => { if (e.key.length === 1 && e.key !== ' ' && !e.metaKey && !e.ctrlKey && !e.altKey && e.target !== ask) ask.focus() })
+
+/* ---------- frame ---------- */
+const booms = []
+let think = 0, thinking = 0, heal = 0, beat = 0, shift = 0, last = performance.now(), slow = 0, clock = 0
+const uA = new Float32Array(SLOTS * 4), uB = new Float32Array(SLOTS * 4), uP = new Float32Array(SLOTS * 4), uM = new Float32Array(SLOTS * 9), uX = new Float32Array(SLOTS * 4)
+const spring = (o, key, to, k, c, dt) => { const v = 'v' + key; o[v] += ((to - o[key]) * k - o[v] * c) * dt; o[key] += o[v] * dt }
+function rotation(a, b, g = 0) {
+  const ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b), cg = Math.cos(g), sg = Math.sin(g)
+  const m = [cb, sa * sb, -ca * sb, 0, ca, sa, sb, -sa * cb, ca * cb], col = i => m.slice(i * 3, i * 3 + 3), x = col(0), y = col(1)
+  return [...x.map((v, i) => v * cg - y[i] * sg), ...x.map((v, i) => v * sg + y[i] * cg), ...col(2)]
+}
+function common(pr) {
+  pr.use()
+  gl.uniform4fv(pr.u('uA'), uA); gl.uniform4fv(pr.u('uB'), uB); gl.uniform4fv(pr.u('uP'), uP); gl.uniform4fv(pr.u('uX'), uX); gl.uniform1f(pr.u('uThink'), think); gl.uniform2f(pr.u('uHome'), homeStamp, home); gl.uniform3f(pr.u('uHand'), hand.x, hand.y, hand.down); gl.uniformMatrix3fv(pr.u('uM'), false, uM)
+  const d = new Date()
+  gl.uniform1f(pr.u('uT'), clock); gl.uniform2f(pr.u('uRes'), W, H); gl.uniform1f(pr.u('pulse'), Math.min(1, beat))
+  for (const k in ears) gl.uniform1f(pr.u(k), ears[k])
+  gl.uniform1f(pr.u('now'), d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds() + d.getMilliseconds() / 1000)
+  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, landTex); gl.uniform1i(pr.u('uLand'), 3)
+  gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, coefTex); gl.uniform1i(pr.u('uCoef'), 4)
+}
+function pass(pr, to, texs, more) {
+  pr.use()
+  gl.bindFramebuffer(gl.FRAMEBUFFER, to?.fb ?? null)
+  gl.viewport(0, 0, to?.w ?? canvas.width, to?.h ?? canvas.height)
+  texs.forEach(([name, s], i) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, s.tex); gl.uniform1i(pr.u(name), i) })
+  more?.()
+  gl.drawArrays(gl.TRIANGLES, 0, 3)
+}
+const blur = (from, pair) => {
+  pass(pBlur, pair[1], [['uTex', from]], () => gl.uniform2f(pBlur.u('uDir'), 1 / pair[0].w, 0))
+  pass(pBlur, pair[0], [['uTex', pair[1]]], () => gl.uniform2f(pBlur.u('uDir'), 0, 1 / pair[0].h))
+}
+function render(dt) {
+  const boom = booms.shift() || [0, 0, 1, 0]
+  common(pStep)
+  gl.uniform4f(pStep.u('uGrab'), grab.x, grab.y, grab.r, grab.on ? 1 : 0); gl.uniform1f(pStep.u('uHeal'), heal)
+  grab.x = hand.x; grab.y = hand.y
+  gl.uniform1f(pStep.u('uDt'), dt); gl.uniform1f(pStep.u('uCalm'), calm ? 1 : 0); gl.uniform1f(pStep.u('uFlow'), world.flow)
+  gl.uniform1f(pStep.u('uStamp'), fire); fire = 0
+  gl.uniform3f(pStep.u('uMouse'), mouse.x, mouse.y, mouse.speed); gl.uniform4f(pStep.u('uBoom'), ...boom)
+  gl.bindVertexArray(swap[cur].vao)
+  gl.enable(gl.RASTERIZER_DISCARD)
+  gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, swap[1 - cur].tf)
+  gl.beginTransformFeedback(gl.POINTS); gl.drawArrays(gl.POINTS, 0, N); gl.endTransformFeedback()
+  gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null)
+  gl.disable(gl.RASTERIZER_DISCARD)
+  cur = 1 - cur
+
+  const fade = calm ? 1 : 1 - Math.exp(-dt * 20 / Math.max(.05, world.trail))
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ZERO, gl.ONE_MINUS_SRC_ALPHA)
+  gl.bindVertexArray(blank)
+  pass(pFade, scene, [], () => gl.uniform1f(pFade.u('uFade'), fade))
+  gl.blendFunc(gl.ONE, gl.ONE)
+  common(pDraw)
+  gl.uniform1f(pDraw.u('uDpr'), dpr); gl.uniform1f(pDraw.u('uGain'), fade)
+  gl.bindVertexArray(swap[cur].vao)
+  gl.drawArrays(gl.POINTS, 0, N)
+  gl.disable(gl.BLEND)
+  gl.bindVertexArray(blank)
+  blur(scene, near); blur(near[0], wide)
+  pass(pFinal, null, [['uTex', scene], ['uNear', near[0]], ['uWide', wide[0]]], () => {
+    gl.uniform1f(pFinal.u('uShift'), shift); gl.uniform1f(pFinal.u('uGlow'), world.glow * (1 + ears.kick * .7)); gl.uniform3f(pFinal.u('uTint'), ...world.tint)
+  })
+  gl.bindVertexArray(null)
+}
+
+function frame(ms) {
+  const raw = (ms - last) / 1000, dt = Math.min(.032, raw)
+  if (dt <= 0) return
+  last = ms
+  if (!calm) clock += dt
+  slow = raw > .024 && raw < .2 ? slow + 1 : Math.max(0, slow - 1)
+  if (slow > 90 && dpr > 1) { dpr = 1; slow = 0; resize() }
+
+  const travelled = mouse.px < -9000 ? 0 : Math.hypot(mouse.x - mouse.px, mouse.y - mouse.py) / dt
+  mouse.speed += (travelled - mouse.speed) * .25; mouse.px = mouse.x; mouse.py = mouse.y
+  const seen = mouse.x > -9000 && !calm, ease = Math.min(1, dt * 5)
+  mouse.tx += ((seen ? (mouse.x / W - .5) * .36 : 0) - mouse.tx) * ease
+  mouse.ty += ((seen ? -(mouse.y / H - .5) * .26 : 0) - mouse.ty) * ease
+  beat *= Math.exp(-dt * 4); shift *= Math.exp(-dt * 3)
+  home = Math.max(0, home - dt / 1.7)
+  think += ((calm ? 0 : thinking) - think) * Math.min(1, dt * (thinking > think ? .9 : 2.6)); if (think < .004 && !thinking) think = 0
+  heal *= Math.exp(-dt * 1.5); if (heal < .05) heal = 0
+  if (busy) beat = Math.max(beat, .3 + .2 * Math.sin(clock * 2.4))
+  for (const k of ['glow', 'trail', 'flow']) world[k] += (worldTo[k] - world[k]) * ease * .5
+  world.tint = world.tint.map((v, i) => v + (worldTo.tint[i] - v) * ease * .4)
+
+  uA.fill(0); uB.fill(0); uX.fill(0)
+  let moving = false
+  uA.set([W / 2, H / 2, 0, 0], 0); uB.set([1, 1, 1, 0], 0); uM.set([1, 0, 0, 0, 1, 0, 0, 0, 1], 0)
+  uA.set([W / 2, H / 2, 0, 1], INK * 4); uB.set([1, 1, .55, 0], INK * 4); uM.set([1, 0, 0, 0, 1, 0, 0, 0, 1], INK * 9)
+  hear(dt)
+  for (const o of things.values()) {
+    const a = o.at, { x, y, s: fit } = place(o), k = o.moved ? 500 : 70, c = o.moved ? 38 : 13
+    spring(a, 'x', x, k, c, dt); spring(a, 'y', y, k, c, dt); spring(a, 'z', o.z, 60, 13, dt)
+    spring(a, 'w', o.w * fit, 80, 14, dt); spring(a, 'h', o.h * fit, 80, 14, dt); spring(a, 'o', 1, 40, 12, dt)
+    for (let i = 0; i < 3; i++) {
+      o.want[i] += ((calm ? 0 : o.spin[i] || 0) + (o.push[i] || 0)) * dt
+      o.rot[i] += (o.want[i] - o.rot[i]) * Math.min(1, dt * 5)
+    }
+    o.push = o.push.map(v => v * Math.exp(-dt * 2))
+    for (let i = 0; i < 4; i++) o.ease[i] = (o.ease[i] || 0) + ((o.params[i] || 0) - (o.ease[i] || 0)) * Math.min(1, dt * 6)
+    const size = o.full ? [W / 2, H / 2] : [a.w / 2, a.h / 2], n = Math.max(1, lists[o.slot].length)
+    const gain = clamp(size[0] * size[1] * 4 / n * .11, .05, 1)
+    uA.set(o.full ? [W / 2 - mouse.tx * 160, H / 2 + mouse.ty * 160, o.z, o.alpha * a.o] : [a.x, a.y, a.z, o.alpha * a.o], o.slot * 4)
+    uB.set([...size, gain, o.full ? 1 : 0], o.slot * 4)
+    uP.set(o.ease.slice(0, 4), o.slot * 4)
+    o.mix = Math.max(0, (o.mix || 0) - dt / (o.time || 2.4))
+    uX.set([o.mix, o.style || 0, o.organic ?? (o.glsl ? .35 : .1), o.solid ?? .75], o.slot * 4)
+    // Large circles settle first and fine detail last
+    if (o.drawn) for (let k = 0, i = o.slot * WAVES * 4; k < WAVES; k++) {
+      const ease = calm ? 1 : Math.min(1, dt * 7.2 / (o.time || 2.4) * (.35 + 1.3 / (1 + k * .12)))
+      for (let j = 0; j < 4; j++, i++) { const d = coefTo[i] - coef[i]; if (Math.abs(d) > 1e-6) { coef[i] += d * ease; moving = true } }
+    }
+    uM.set(o.full ? [1, 0, 0, 0, 1, 0, 0, 0, 1] : rotation(o.rot[0] + mouse.ty, o.rot[1] + mouse.tx, o.rot[2]), o.slot * 9)
+  }
+  if (moving) { gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, coefTex); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, WAVES, SLOTS, gl.RGBA, gl.FLOAT, coef) }
+  for (const o of leaving) {
+    if (o.thrown) { o.at.x += o.thrown[0] * dt; o.at.y += o.thrown[1] * dt }
+    spring(o.at, 'o', 0, 160, 25, dt); spring(o.at, 'z', -220, 60, 15, dt)
+  }
+  for (const o of [...things.values(), ...leaving]) if (!o.full) {
+    const a = o.at, s = a.w / o.w
+    o.el.style.width = o.w + 'px'; o.el.style.height = o.h + 'px'
+    o.el.style.opacity = clamp(a.o, 0, 1)
+    o.el.style.transform = `translate3d(${a.x - o.w / 2}px,${a.y - o.h / 2}px,${a.z}px) rotateX(${mouse.ty}rad) rotateY(${mouse.tx}rad) scale(${s})`
+  }
+  render(dt)
+}
+function loop(ms) { requestAnimationFrame(loop); frame(ms) }
+
+addEventListener('resize', resize)
+resize()
+let saved
+try { saved = JSON.parse(localStorage.getItem('wisp.scene')) } catch {}
+compile([])
+for (const o of saved?.length ? saved : SEED) { try { set({ ...o, op: 'set', drag: o.drag === 'spin' ? 'sculpt' : o.drag }) } catch (e) { console.warn(e.message) } }
+if (!things.size) SEED.forEach(set)
+// Every start opens calm; Murth takes the music from there
+music({ bpm: 62, root: 45, scale: 'major', chords: [0, 5, 3, 4], pad: .7, arp: .12, melody: .25, bright: .26, space: .75, drift: .25, volume: .5, time: 6 })
+requestAnimationFrame(loop)
+</script>
+</body>
+</html>
