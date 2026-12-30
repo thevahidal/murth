@@ -1,5 +1,7 @@
 # Murth OS
 
+![Murth: a storm of light being tamed into waves](site/dist/img/murth.webp)
+
 A dark space of 90,000 particles of light with nothing built in. You type or talk, and an agent called Murth becomes what you ask for: drawings, clocks, lists, words, music.
 
 [thevahidal.github.io/murth](https://thevahidal.github.io/murth/), built with [Jake](https://github.com/thevahidal/jake) from `site/`.
@@ -15,6 +17,10 @@ node server.js
 Open http://localhost:4747. Click once for sound, and press Talk once to allow the microphone. After that, say "Murth" to wake it.
 
 `PORT` changes the port and `WISP_MODEL` the model (default `sonnet`).
+
+## Spaces
+
+Scroll, or press Page Up and Page Down, to move between spaces. Each holds its own things, and scrolling past the last one opens an empty one. Pinch, or hold Ctrl and scroll, to zoom an object.
 
 ## Languages
 

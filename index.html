@@ -9,7 +9,7 @@
 *{box-sizing:border-box;margin:0}
 html,body{height:100%;overflow:hidden;background:#050709;color:var(--ice);font:300 15px/1.45 "Avenir Next","Segoe UI",system-ui,sans-serif}
 canvas{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
-#stage{position:fixed;inset:0;perspective:1100px;overflow:hidden}
+#stage{position:fixed;inset:0;touch-action:none;perspective:1100px;overflow:hidden}
 .thing{position:absolute;left:0;top:0;touch-action:none;user-select:none;-webkit-user-select:none;cursor:grab}
 .thing:active{cursor:grabbing}
 .thing.none{pointer-events:none}
@@ -31,11 +31,21 @@ canvas{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
 #say{min-height:24px;color:var(--dim);text-shadow:0 0 12px #000}
 #words{position:fixed;left:0;top:0;margin:0;pointer-events:none;z-index:9998;white-space:pre-line;text-wrap:balance;line-height:1.25;text-shadow:0 0 18px #000,0 0 6px #000}
 #words span{display:inline-block}
+#bar,#spaces{transition:opacity 2s}
+.dawn #bar,.dawn #spaces{opacity:0}
+#spaces{position:fixed;right:0;top:50%;transform:translateY(-50%);display:flex;flex-direction:column;z-index:9997}
+#spaces[hidden]{display:none}
+#spaces button{width:26px;height:22px;padding:0;background:none;border:0;cursor:pointer;display:grid;place-items:center}
+#spaces button::before{content:'';width:5px;height:5px;border-radius:5px;background:var(--dim);opacity:.4;transition:height .5s,opacity .5s,background .5s}
+#spaces button[aria-current=true]::before{height:16px;opacity:1;background:var(--ice)}
+#spaces button.news::before{background:var(--amber);opacity:1}
+#spaces button:focus-visible{outline:1px solid var(--amber);outline-offset:-3px;border-radius:8px}
 </style>
 </head>
-<body>
+<body class="dawn">
 <canvas id="c"></canvas>
 <main id="stage"></main>
+<nav id="spaces" aria-label="Spaces" hidden></nav>
 <p id="words" role="status" dir="auto"></p>
 <form id="bar">
   <input id="ask" aria-label="Ask for anything" placeholder="Ask for anything" autocomplete="off" dir="auto" autofocus>
@@ -65,7 +75,22 @@ function say(text) {
 /* ---------- the matter the agent starts with ---------- */
 const SEED = [
   { op: 'set', id: 'field', full: true, share: .18, alpha: .5, drag: 'none', label: 'background dust', glsl: 'p = vec3(fract(r.xy + t*0.004*(0.4+r.w))*2.6-1.3, r.z*1.6-1.1); c.rgb = mix(c.rgb, vec3(1.0,0.65,0.35), step(0.9, r.w)); c.a *= 0.4+0.6*sin(t+r.w*90.0)*sin(t*0.7+r.w*50.0);' },
-  { op: 'set', id: 'core', x: 0, y: .16, w: 460, h: 460, spin: [0, .15, 0], label: 'orb', glsl: 'if (r.w < 0.14) { float k = step(0.07, r.w); float a = r.x*TAU + t*(0.5+0.2*k); p = vec3(cos(a), (r.y-0.5)*0.04, sin(a))*(0.86+0.12*k); p.xy *= rot(0.5-1.4*k); c.rgb = mix(vec3(1.0,0.6,0.25), c.rgb, k); } else { vec3 d = ball(r.xy); float n = noise(d*2.4+t*0.35)-0.5 + 0.4*(noise(d*6.0-t*0.6)-0.5); p = d*0.58*(1.0+n*(0.45+pulse*0.9)+pulse*0.1); c.rgb = mix(c.rgb, vec3(1.0,0.5,0.2), smoothstep(0.12,0.4,n)); if (r.w < 0.4) { p *= sqrt(r.z)*0.8; c *= vec4(0.4,0.7,1.0,0.5); } }' },
+  { op: 'set', id: 'core', x: 0, y: .16, w: 480, h: 480, organic: 0, label: 'Murth', glsl: `// Murth: a storm of light being tamed into waves
+float w = fract(r.w*1.0), e = fract(w*613.0), e2 = fract(w*3571.0), T = t*0.5; vec3 white = vec3(0.97,1.0,0.99), mint = vec3(0.40,0.95,0.84), blue = vec3(0.20,0.42,1.0), rose = vec3(1.0,0.56,0.42);
+float k = floor(w*3.9999), row = floor(r.y*40.0), lane = e < 0.6 ? (row + 0.5)/20.0 - 1.0 : r.y*2.0 - 1.0, x = r.x*2.0 - 1.0;
+float ph = k*1.45, roll = sin(2.6*x + T + ph + 1.1*lane) + 0.55*sin(4.3*x - T*1.25 + ph*2.0 - 1.7*lane) + 0.35*sin(3.1*lane + T*0.8 + ph);
+float y = (k - 1.5)*0.17 + 0.165*roll*(1.0 - 0.45*x*x), room = 0.86*sqrt(max(0.0, 1.0 - y*y*1.35)), disc = sqrt(1.0 - lane*lane*0.98);
+p = vec3(x*disc*room, y, lane*room*0.8);
+float crest = smoothstep(0.2, 1.7, roll), facing = 0.5 + 0.5*cos(2.6*x + T + ph + 1.1*lane);
+// The storm reaches in from one side, and is calmed again and again
+float storm = pow(smoothstep(0.16, -1.02, x + 0.17*sin(T*0.9) + 0.12*sin(2.0*lane + T*1.6 + ph)), 1.4);
+vec4 h = fract(sin((row + k*41.0 + 1.0)*vec4(12.9898,78.233,37.719,93.989))*43758.5453)*TAU;
+p += storm*vec3(0.24*sin(7.0*x + h.x + T) + 0.14*sin(13.0*x + h.y - T*1.4) - 0.10, 0.36*sin((4.0 + 0.5*h.z)*x + h.w + T*1.1) + 0.18*sin(11.0*x + h.x - T*1.3), 0.40*sin(6.0*x + h.y - T*0.8) + 0.18*sin(10.0*x + h.z + T*1.2));
+vec3 stray = ball(fract(r.zy*vec2(1.0,57.3))); p += stray*(0.004 + 0.05*pow(e2, 8.0) + storm*(0.012 + 0.42*pow(e2, 9.0)));
+c.rgb = mix(mix(blue, mint, clamp(0.25 + k*0.22 + 0.25*roll, 0.0, 1.0)), k == 0.0 ? rose : white, crest*(k == 0.0 ? 0.9 : 0.55));
+c.rgb = mix(c.rgb, mix(vec3(0.45,0.35,1.0), rose, 0.5 + 0.5*sin(h.x)), 0.55*storm);
+c.a = (0.06 + 0.32*facing*facing + 0.65*crest)*smoothstep(1.0, 0.55, abs(lane))*(0.55 + 0.45*smoothstep(-0.8, 0.8, lane))*1.7*mix(smoothstep(1.0, 0.7, x), 1.0, storm) + 0.42*storm*(1.0 - 0.7*e2);
+p.yz *= rot(0.42); p.xy *= rot(-0.22 + 0.05*sin(t*0.2)); p *= 1.08;` },
 ]
 
 /* ---------- shaders ---------- */
@@ -242,8 +267,9 @@ function compile(list) {
 const quad4 = () => new Float32Array(N * 4)
 const qData = quad4(), teleData = quad4(), colData = new Uint8Array(N * 4), slotData = new Float32Array(N), start = new Float32Array(N * 9)
 for (let i = 0; i < N; i++) {
-  const a = Math.random() * TAU, r = 300 + Math.random() * innerWidth
-  start.set([innerWidth / 2 + Math.cos(a) * r, innerHeight / 2 + Math.sin(a) * r, rnd(600), -Math.sin(a) * 1500, Math.cos(a) * 1500, 0], i * 9)
+  // Everything begins in one point
+  const a = Math.random() * TAU, r = 2.5 * Math.random()
+  start.set([innerWidth / 2 + Math.cos(a) * r, innerHeight * .42 + Math.sin(a) * r, rnd(2), 0, 0, 0], i * 9)
 }
 const buffer = (data, use = gl.DYNAMIC_DRAW) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, data, use); return b }
 const bQ = buffer(qData), bSlot = buffer(slotData), bCol = buffer(colData), bTele = buffer(teleData)
@@ -391,7 +417,7 @@ function deal() {
 const NUM = ['x', 'y', 'z', 'w', 'h', 'rx', 'ry', 'rz', 'alpha', 'share', 'organic', 'solid']
 const DOCKS = ['top-left', 'top', 'top-right', 'left', 'right', 'bottom-left', 'bottom', 'bottom-right']
 const MORPHS = ['waves', 'vortex', 'invert', 'shatter', 'melt']
-const SPEC = [...NUM, 'glsl', 'path', 'text', 'html', 'color', 'params', 'spin', 'drag', 'full', 'label', 'dock', 'memo']
+const SPEC = [...NUM, 'glsl', 'path', 'text', 'html', 'color', 'params', 'spin', 'drag', 'full', 'label', 'dock', 'memo', 'pin']
 function set(cmd) {
   const id = String(cmd.id || '')
   if (!id) throw Error('set needs an id')
@@ -425,7 +451,7 @@ function set(cmd) {
   }
   if ('x' in cmd || 'y' in cmd || 'dock' in cmd) { o.moved = null; if (!('dock' in cmd)) o.dock = '' }
   if (circles) {
-    coefTo.set(circles, o.slot * WAVES * 4)
+    coefTo.set(o.circles = circles, o.slot * WAVES * 4)
     // A first drawing grows out of its largest circles; later ones blend from the last
     if (!old?.drawn) coef.fill(0, o.slot * WAVES * 4, (o.slot + 1) * WAVES * 4)
     o.drawn = true; o.inside = drawn.inside
@@ -744,7 +770,8 @@ function hushWords() { if (spoken) speak({ text: '' }) }
 const BRIDGE = `<!DOCTYPE html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline';img-src data:;media-src data:;form-action 'none'">
 <style>:root{color-scheme:dark}*{box-sizing:border-box}html,body{height:100%;margin:0;background:transparent;cursor:grab;-webkit-user-select:none;user-select:none;color:#eaf6f1;font:300 16px/1.45 "Avenir Next","Segoe UI",system-ui,sans-serif;overflow:auto;scrollbar-width:none}
 button,input,textarea,select{font:inherit;color:inherit;background:none;border:0;outline:0}button{cursor:pointer}button:focus-visible{outline:1px solid #ffb765;outline-offset:3px;border-radius:6px}</style>
-<script>window.murth=window.wisp={do:c=>parent.postMessage({do:c},'*'),ask:t=>parent.postMessage({ask:String(t)},'*'),save:m=>{murth.memo=m;parent.postMessage({memo:m},'*')},memo:null};${glyphs};${melt};(${living})(${FORM})<\/script>${GOO}`
+<script>window.murth=window.wisp={do:c=>parent.postMessage({do:c},'*'),ask:t=>parent.postMessage({ask:String(t)},'*'),save:m=>{murth.memo=m;parent.postMessage({memo:m},'*')},memo:null};
+addEventListener('wheel',e=>{for(let n=e.target;n&&n.nodeType===1;n=n.parentElement)if(n.scrollHeight>n.clientHeight+1&&/auto|scroll/.test(getComputedStyle(n).overflowY))return;e.preventDefault();parent.postMessage({wheel:[e.deltaY,e.ctrlKey]},'*')},{passive:false});${glyphs};${melt};(${living})(${FORM})<\/script>${GOO}`
 function layer(o, html) {
   const old = o.frame
   if (o.words?.length) scatter(spots(o.words))
@@ -761,7 +788,9 @@ function layer(o, html) {
 let lastAsk = 0
 addEventListener('message', e => {
   const o = [...things.values()].find(o => o.frame && o.frame.contentWindow === e.source)
-  if (!o || !e.data) return
+  if (!e.data) return
+  if (!o) return murmur(e)
+  if (e.data.wheel) { const [y, pinch] = e.data.wheel; pinch ? zoom(o, y) : turn(y) }
   if ('memo' in e.data && JSON.stringify(e.data.memo ?? null).length < 30000) { o.memo = e.data.memo; keep() }
   if (e.data.pull) {
     const p = e.data.pull, at = place(o)
@@ -910,7 +939,7 @@ function music(c) {
   else {
     if (tune.to.volume === 0 && !('volume' in c)) tune.to.volume = .7
     if (!tune.on) { Object.assign(tune, tune.next, { on: true, step: 0, at: 0 }); tune.next = {} }
-    if (!audio || audio.state !== 'running') say('Click anywhere to let the music start')
+    setTimeout(() => { if (!audio || audio.state !== 'running') say('Click anywhere to let the music start') }, calm ? 0 : 6000)
   }
 }
 // A morph on screen dips the whole mix through a filter, so the music turns with it
@@ -931,6 +960,17 @@ function hear(dt) {
 }
 
 /* ---------- controller ---------- */
+// here is the space on screen, asked the one the last request came from
+const spaces = [{ asleep: [], waiting: [] }]
+let here = spaces[0], asked = null
+const describe = (o, full) => {
+  const p = place(o), keep = k => o[k] !== undefined && o[k] !== '' && (full || !['glsl', 'html', 'path'].includes(k))
+  return {
+    id: o.id, ...Object.fromEntries(SPEC.filter(keep).map(k => [k, o[k]])),
+    ...(!o.full && { x: +(p.x / W * 2 - 1).toFixed(2), y: +(1 - p.y / H * 2).toFixed(2), box: (o.html && o.words?.length ? lines(o).reduce((a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]) : [p.x - o.w * p.s / 2, p.y - o.h * p.s / 2, p.x + o.w * p.s / 2, p.y + o.h * p.s / 2]).map(Math.round) }),
+    madeOf: ['glsl', 'path', 'text', 'html'].filter(k => o[k]), showing: o.words?.map(w => w.t).join(' ').slice(0, 600) || undefined, fields: o.fields?.length ? o.fields : undefined,
+  }
+}
 const OPS = {
   set,
   remove: c => { const o = things.get(c.id); if (!o) throw Error(`No object "${c.id}"`); remove(o) },
@@ -947,18 +987,23 @@ const OPS = {
       music: tune.on && tune.to.volume ? { ...tune.to, root: tune.root, scale: tune.scale, chords: tune.chords, notes: tune.notes, ...tune.next, audible: audio?.state === 'running' } : 'silent',
       lastTouch: touched && ago(touched.time) < 180 ? { ...touched, time: undefined, secondsAgo: ago(touched.time) } : undefined,
       personDid: (c.take ? events.splice(0) : events).map(e => `${e.text}, ${ago(e.time)}s ago`),
-      objects: [...things.values()].map(o => {
-        const p = place(o), keep = k => o[k] !== undefined && o[k] !== '' && (c.full || !['glsl', 'html', 'path'].includes(k))
-        return {
-          id: o.id, ...Object.fromEntries(SPEC.filter(keep).map(k => [k, o[k]])),
-          ...(!o.full && { x: +(p.x / W * 2 - 1).toFixed(2), y: +(1 - p.y / H * 2).toFixed(2), box: (o.html && o.words?.length ? lines(o).reduce((a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]) : [p.x - o.w * p.s / 2, p.y - o.h * p.s / 2, p.x + o.w * p.s / 2, p.y + o.h * p.s / 2]).map(Math.round) }),
-          madeOf: ['glsl', 'path', 'text', 'html'].filter(k => o[k]), showing: o.words?.map(w => w.t).join(' ').slice(0, 600) || undefined, fields: o.fields?.length ? o.fields : undefined,
-        }
-      }),
+      objects: [...things.values()].map(o => describe(o, c.full)),
+      spaces: spaces.map((s, i) => ({ n: i + 1, name: s.name, here: s === here || undefined, holds: holds(s) })),
     }
   },
   heal: () => { heal = 6 },
-  look: c => { if (document.hidden) for (let i = 0; i < 150; i++) frame(last + 16.7); 
+  space: c => {
+    if (c.to !== undefined) {
+      const at = spaces.indexOf(here), named = spaces.findIndex(s => s.name && s.name.toLowerCase() === String(c.to).toLowerCase())
+      const n = c.to === 'new' ? spaces.length : c.to === 'next' ? at + 1 : c.to === 'previous' ? at - 1 : named >= 0 ? named : Number.isInteger(+c.to) ? c.to - 1 : NaN
+      if (!(n >= 0 && n <= spaces.length)) throw Error(`No space "${c.to}"`)
+      go(n, c.to === 'new')
+      asked = here
+    }
+    if (c.name !== undefined) here.name = String(c.name).slice(0, 40)
+    dots(); keep()
+  },
+  look: c => { if (asked && asked !== here) throw Error('The person is in another space now'); if (document.hidden) for (let i = 0; i < 150; i++) frame(last + 16.7); 
     if (!c.small) return canvas.toDataURL('image/png')
     const s = document.createElement('canvas'), k = Math.min(1, 900 / W)
     s.width = W * k; s.height = H * k
@@ -969,15 +1014,17 @@ const OPS = {
 const later = new Set()
 function perform(cmd) {
   if (!Object.hasOwn(OPS, cmd.op)) throw Error(`Unknown op "${cmd.op}"`)
-  if (cmd.after > 0) { const id = setTimeout(() => { later.delete(id); try { perform({ ...cmd, after: 0 }) } catch (e) { console.warn(e.message) } }, Math.min(600, cmd.after) * 1000); later.add(id); return }
+  if (cmd.after > 0) { const at = here, id = setTimeout(() => { later.delete(id); if (at !== here) { at.waiting.push({ ...cmd, after: 0 }); return dots() } try { perform({ ...cmd, after: 0 }) } catch (e) { console.warn(e.message) } }, Math.min(600, cmd.after) * 1000); later.add(id); return }
+  resume()
   const value = OPS[cmd.op](cmd)
   if (['set', 'remove', 'clear', 'world'].includes(cmd.op)) keep()
   return value
 }
 let keepTimer
 function keep() {
+  if (before) return
   clearTimeout(keepTimer)
-  keepTimer = setTimeout(() => { try { localStorage.setItem('wisp.scene', JSON.stringify(OPS.state({ full: true }).objects)) } catch {} }, 500)
+  keepTimer = setTimeout(() => { try { localStorage.setItem('wisp.spaces', JSON.stringify({ at: spaces.indexOf(here), list: spaces.map(s => ({ name: s.name, objects: s === here ? [...things.values()].map(o => describe(o, true)) : s.asleep.map(o => o.el ? describe(o, true) : o) })) })) } catch {} }, 500)
 }
 let audio
 // Browsers only allow sound that starts from a click or key press
@@ -1015,11 +1062,15 @@ if (location.protocol.startsWith('http')) {
     // The flock lands in the first form that arrives
     if (m.cmd?.op === 'set' && thinking > .1) thinking = .1
     // A new request replaces whatever the last one still had scheduled
-    if (m.busy) { later.forEach(clearTimeout); later.clear() }
+    if (m.busy) { later.forEach(clearTimeout); later.clear(); asked = here }
+    if (m.busy === false && !m.review) asked = null
     if (m.say) say(m.say)
     if (!m.cmd) return
     let r
-    try { r = { ok: true, value: perform(m.cmd) } } catch (err) { r = { ok: false, error: err.message } }
+    // An answer belongs to the space it was asked in, and waits there
+    const away = asked && spaces.includes(asked) && asked !== here && ['set', 'remove', 'clear', 'say', 'burst', 'world', 'music'].includes(m.cmd.op)
+    if (away) { asked.waiting.push(m.cmd); dots() }
+    try { r = { ok: true, value: away ? undefined : perform(m.cmd) } } catch (err) { r = { ok: false, error: err.message } }
     post('/ack', { n: m.n, ...r }).catch(() => {})
   }
   link.onerror = () => { busy = false; thinking = 0 }
@@ -1251,8 +1302,101 @@ function handle(o) {
   el.addEventListener('pointerdown', e => { el.setPointerCapture(e.pointerId); o.down(e.clientX, e.clientY, e.button === 0 && !e.shiftKey) })
   el.addEventListener('pointermove', e => o.drags(e.clientX, e.clientY))
   el.addEventListener('pointerup', () => o.up()); el.addEventListener('pointercancel', () => o.up())
-  el.addEventListener('wheel', e => { e.preventDefault(); o.zoom = clamp(o.zoom * Math.exp(-e.deltaY * .002), .4, 3) }, { passive: false })
+  el.addEventListener('wheel', e => { if (e.ctrlKey) { e.preventDefault(); e.stopPropagation(); zoom(o, e.deltaY) } }, { passive: false })
+  // Safari reports a trackpad pinch this way
+  let was
+  el.addEventListener('gesturestart', e => { e.preventDefault(); was = o.zoom })
+  el.addEventListener('gesturechange', e => { e.preventDefault(); o.zoom = clamp(was * e.scale, .4, 3) })
 }
+const zoom = (o, y) => { o.zoom = clamp(o.zoom * Math.exp(-y * .008), .4, 3) }
+
+/* ---------- spaces ---------- */
+const stays = o => o.id === 'field' || o.pin
+const unused = s => !s.asleep.length && !s.waiting.length && (s !== here || [...things.values()].every(o => stays(o) || (o.id === 'core' && o.glsl === SEED[1].glsl && !o.html && !o.text && !o.path)))
+const holds = s => (s === here ? [...things.values()].filter(o => !stays(o)) : s.asleep).map(o => o.label || o.id)
+function dots() {
+  const nav = $('#spaces')
+  nav.hidden = spaces.length < 2
+  nav.replaceChildren(...spaces.map((s, i) => {
+    const b = document.createElement('button')
+    b.type = 'button'; b.title = s.name || `Space ${i + 1}`; b.setAttribute('aria-label', b.title); b.setAttribute('aria-current', s === here)
+    b.classList.toggle('news', !!s.waiting.length)
+    b.onclick = () => go(i)
+    return b
+  }))
+}
+// Things in other spaces keep running, only out of sight
+function leave(o) {
+  things.delete(o.id)
+  if (o.el.contains(document.activeElement)) ask.focus()
+  o.el.inert = true; o.moved = null; o.thrown = null
+  leaving.add(o)
+  o.gone = setTimeout(() => { leaving.delete(o); o.el.style.visibility = 'hidden' }, 700)
+  if (o.words?.length) scatter(spots(o.words))
+}
+function enter(o) {
+  if (!o.el) return set(o)
+  const used = [...things.values()].map(b => b.slot)
+  o.slot = Array.from({ length: SLOTS - 2 }, (_, i) => i + 1).find(s => !used.includes(s))
+  clearTimeout(o.gone); leaving.delete(o)
+  o.el.inert = false; o.el.style.visibility = ''
+  o.mix = calm ? 0 : 1; o.style = 0; o.time = 2.4; o.at.o = 0
+  if (o.circles) { coefTo.set(o.circles, o.slot * WAVES * 4); coef.fill(0, o.slot * WAVES * 4, (o.slot + 1) * WAVES * 4) }
+  things.set(o.id, o)
+}
+function go(n, fresh) {
+  resume()
+  if (n >= spaces.length) {
+    if (spaces.length > 8 || (unused(here) && !fresh)) { beat = 1; return }
+    n = spaces.push({ asleep: [], waiting: [] }) - 1
+  }
+  const from = here, to = spaces[Math.max(0, n)]
+  if (to === from) return
+  hushWords()
+  // An empty space is not worth keeping
+  const drop = unused(from) && from !== asked
+  const mine = [...things.values()].filter(o => !stays(o))
+  mine.forEach(leave)
+  if (drop) { spaces.splice(spaces.indexOf(from), 1); mine.forEach(o => { clearTimeout(o.gone); setTimeout(() => { leaving.delete(o); o.el.remove() }, 700) }) }
+  else from.asleep = mine
+  here = to
+  const back = to.asleep.length ? to.asleep.splice(0) : [SEED[1]]
+  for (const o of back) if (!things.has(o.id)) { try { enter(o) } catch (e) { console.warn(e.message) } }
+  compile([...things.values()])
+  deal(); things.forEach(fill); fillInk(); sync()
+  for (const o of things.values()) if (o.words?.length && !stays(o)) spell(o.words)
+  shift = 1; beat = 1.2
+  for (const c of to.waiting.splice(0)) { try { perform(c) } catch (e) { console.warn(e.message) } }
+  note(`went to space ${spaces.indexOf(here) + 1}`, 'space')
+  dots(); keep()
+}
+// What a thing says while its space is out of sight: it may save, and a timer may still ring
+function murmur(e) {
+  const o = spaces.flatMap(s => s.asleep).find(o => o.frame && o.frame.contentWindow === e.source), d = e.data
+  if (!o) return
+  if ('memo' in d && JSON.stringify(d.memo ?? null).length < 30000) { o.memo = d.memo; keep() }
+  if (d.do?.params && (d.do.id ?? o.id) === o.id) o.params = d.do.params
+  if (['say', 'sound'].includes(d.do?.op)) { try { perform(d.do) } catch (err) { console.warn(err.message) } }
+}
+// One turn for each scroll, however long the trackpad keeps gliding
+let rolled = 0, rollAt = 0, turned = 0
+function turn(y) {
+  const now = performance.now(), quiet = now - rollAt > 160
+  rollAt = now
+  if (quiet) rolled = 0
+  if (now - turned < 900 || (turned && !quiet && rolled === Infinity)) return
+  rolled += y
+  if (Math.abs(rolled) < 50) return
+  const way = Math.sign(rolled)
+  rolled = Infinity; turned = now
+  step(way)
+}
+const step = way => go(spaces.indexOf(here) + way)
+stage.addEventListener('wheel', e => { e.preventDefault(); if (!e.ctrlKey) turn(e.deltaY) }, { passive: false })
+addEventListener('keydown', e => { const way = { PageDown: 1, PageUp: -1 }[e.key]; if (way) { e.preventDefault(); step(way) } })
+let swipe
+stage.addEventListener('pointerdown', e => { swipe = e.target === stage && e.pointerType === 'touch' ? [e.clientX, e.clientY] : null })
+stage.addEventListener('pointerup', e => { if (!swipe) return; const dx = e.clientX - swipe[0], dy = e.clientY - swipe[1]; swipe = null; if (Math.abs(dy) > 70 && Math.abs(dy) > Math.abs(dx)) step(dy < 0 ? 1 : -1) })
 function inhale(text) {
   const box = ask.getBoundingClientRect()
   scatter(sample(text, '300', 21).pts.map(p => [box.left + box.width / 2 + p[0], box.top + box.height / 2 + p[1]]))
@@ -1263,6 +1407,26 @@ addEventListener('keydown', e => { if (e.key.length === 1 && e.key !== ' ' && !e
 
 /* ---------- frame ---------- */
 const booms = []
+// The beginning: one point, then everything, then Murth, then whatever was here last time
+const BANG = 1.4
+let dawn = calm ? 9 : 0, before = null
+function begin(dt) {
+  const was = dawn
+  dawn += dt
+  if (was < BANG && dawn >= BANG) {
+    for (const k of [1, .8, .6]) booms.push([W / 2, H * .42, Math.max(W, H) * 2, 3800 * k])
+    shift = 2.4; beat = 1.6; heal = 0
+    const o = things.get('core'); if (o) { o.mix = 1; o.style = 0; o.time = 3.4 }
+  }
+  if (was < 2.6 && dawn >= 2.6) document.body.classList.remove('dawn')
+  if (dawn > 5) resume()
+}
+function resume() {
+  if (!before) return
+  const list = before; before = null
+  if (!list.some(o => o.id === 'core')) things.get('core') && remove(things.get('core'))
+  for (const o of list) { try { set({ ...o, op: 'set', drag: o.drag === 'spin' ? 'sculpt' : o.drag }) } catch (e) { console.warn(e.message) } }
+}
 let think = 0, thinking = 0, heal = 0, beat = 0, shift = 0, last = performance.now(), slow = 0, clock = 0
 const uA = new Float32Array(SLOTS * 4), uB = new Float32Array(SLOTS * 4), uP = new Float32Array(SLOTS * 4), uM = new Float32Array(SLOTS * 9), uX = new Float32Array(SLOTS * 4)
 const spring = (o, key, to, k, c, dt) => { const v = 'v' + key; o[v] += ((to - o[key]) * k - o[v] * c) * dt; o[key] += o[v] * dt }
@@ -1298,7 +1462,7 @@ function render(dt) {
   common(pStep)
   gl.uniform4f(pStep.u('uGrab'), grab.x, grab.y, grab.r, grab.on ? 1 : 0); gl.uniform1f(pStep.u('uHeal'), heal)
   grab.x = hand.x; grab.y = hand.y
-  gl.uniform1f(pStep.u('uDt'), dt); gl.uniform1f(pStep.u('uCalm'), calm ? 1 : 0); gl.uniform1f(pStep.u('uFlow'), world.flow)
+  gl.uniform1f(pStep.u('uDt'), dawn < BANG ? 0 : dt); gl.uniform1f(pStep.u('uCalm'), calm ? 1 : 0); gl.uniform1f(pStep.u('uFlow'), world.flow)
   gl.uniform1f(pStep.u('uStamp'), fire); fire = 0
   gl.uniform3f(pStep.u('uMouse'), mouse.x, mouse.y, mouse.speed); gl.uniform4f(pStep.u('uBoom'), ...boom)
   gl.bindVertexArray(swap[cur].vao)
@@ -1315,7 +1479,7 @@ function render(dt) {
   pass(pFade, scene, [], () => gl.uniform1f(pFade.u('uFade'), fade))
   gl.blendFunc(gl.ONE, gl.ONE)
   common(pDraw)
-  gl.uniform1f(pDraw.u('uDpr'), dpr); gl.uniform1f(pDraw.u('uGain'), fade)
+  gl.uniform1f(pDraw.u('uDpr'), dpr); gl.uniform1f(pDraw.u('uGain'), fade * (dawn < BANG ? (dawn / BANG) ** 3 * .05 : 1 + 5 * Math.exp((BANG - dawn) * 1.5)))
   gl.bindVertexArray(swap[cur].vao)
   gl.drawArrays(gl.POINTS, 0, N)
   gl.disable(gl.BLEND)
@@ -1331,6 +1495,7 @@ function frame(ms) {
   const raw = (ms - last) / 1000, dt = Math.min(.032, raw)
   if (dt <= 0) return
   last = ms
+  if (dawn < 9) begin(dt)
   if (!calm) clock += dt
   slow = raw > .024 && raw < .2 ? slow + 1 : Math.max(0, slow - 1)
   if (slow > 90 && dpr > 1) { dpr = 1; slow = 0; resize() }
@@ -1395,10 +1560,22 @@ function loop(ms) { requestAnimationFrame(loop); frame(ms) }
 addEventListener('resize', resize)
 resize()
 let saved
-try { saved = JSON.parse(localStorage.getItem('wisp.scene')) } catch {}
+try {
+  const kept = JSON.parse(localStorage.getItem('wisp.spaces'))
+  if (kept?.list?.length) {
+    spaces.splice(0, 1, ...kept.list.map(s => ({ name: s.name, asleep: s.objects, waiting: [] })))
+    here = spaces[kept.at] || spaces[0]
+    saved = here.asleep; here.asleep = []
+  } else saved = JSON.parse(localStorage.getItem('wisp.scene'))
+} catch {}
 compile([])
-for (const o of saved?.length ? saved : SEED) { try { set({ ...o, op: 'set', drag: o.drag === 'spin' ? 'sculpt' : o.drag }) } catch (e) { console.warn(e.message) } }
-if (!things.size) SEED.forEach(set)
+// The first body of Murth, from before it had this one
+const older = o => o.id === 'core' && /^(if \(r\.w < 0\.14\) \{ float k = step\(0\.07, r\.w\)|\/\/ Murth: a wobbling)/.test(o.glsl)
+for (const s of spaces) s.asleep = s.asleep.map(o => older(o) ? SEED[1] : o)
+SEED.forEach(set)
+before = saved?.length ? saved.map(o => older(o) ? SEED[1] : o) : null
+if (dawn > 5) resume()
+dots()
 // Every start opens calm; Murth takes the music from there
 music({ bpm: 62, root: 45, scale: 'major', chords: [0, 5, 3, 4], pad: .7, arp: .12, melody: .25, bright: .26, space: .75, drift: .25, volume: .5, time: 6 })
 requestAnimationFrame(loop)
