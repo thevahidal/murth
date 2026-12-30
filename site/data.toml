@@ -12,24 +12,73 @@ collections = []
 custom_css = ".avatar, .site-nav { display: none; }"
 
 [[sections]]
+place = "hero"
+shape = "orb"
+
+[[sections]]
+shape = "home.glsl"
+title = "Home"
+description = "The evening is yours."
+[[sections.items]]
+text = "7°, clearing"
+[[sections.items]]
+text = "Slow piano"
+[[sections.items]]
+text = "6,200 steps"
+[[sections.items]]
+title = "Call Mum"
+url = "#"
+[[sections.items]]
+title = "Buy bread"
+url = "#"
+[[sections.items]]
+title = "Water the plants"
+url = "#"
+[[sections.items]]
+title = "Send Sam the photos"
+url = "#"
+
+[[sections]]
+shape = "work.glsl"
+title = "Work"
+description = "“Checkout is failing. Why?”"
+[[sections.items]]
+title = "Roll it back"
+description = "Orders are flowing again."
+url = "#"
+
+[[sections]]
+shape = "breath.glsl"
+title = "Calm"
+description = "“I can’t switch off.”"
+[[sections.items]]
+title = "Breathe with me"
+description = "In, and out."
+url = "#"
+
+[[sections]]
+shape = "day.glsl"
+title = "Focus"
+description = "“When can I think today?”"
+[[sections.items]]
+title = "Guard those hours"
+description = "Two to four, all yours."
+url = "#"
+
+[[sections]]
 shape = "jellyfish"
-title = "“Draw a jellyfish.”"
+title = "Fun"
+description = "“Draw me a jellyfish.”"
 
 [[sections]]
-shape = "flower"
-title = "“Now a flower.”"
-
-[[sections]]
-shape = "hello"
-title = "“Say hello.”"
-
-[[sections]]
-shape = "wave"
-title = "“Take me to the sea.”"
+shape = "game.glsl"
+title = "Play"
+description = "“Make me a game.”"
 
 [[sections]]
 shape = "universe"
-title = "“Show me everything.”"
+title = "Future"
+description = "“Show me everything.”"
 
 [[sections]]
 shape = "ask"
